@@ -11,7 +11,6 @@ import {
 } from './components/PreGraphCanvas';
 import {
   createEmptyFacetQuery,
-  hasActiveFacets,
   isBitSet,
   loadAndPrepareStore,
   pickUniformRandomNode,
@@ -150,35 +149,14 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  // Hot Phase: Run PreFacet cross-filtering
+  // Hot Phase: Run PreFacet cross-filtering (zero-alloc bitmask passthrough)
   const facetQueryResult = useMemo(() => {
     if (!store) return null;
     return runFacetQuery(store, facets);
   }, [store, facets]);
 
-  // Compute visible nodes from PreFacet bitmask
-  const { visibleNodes, visibleNodeIds } = useMemo(() => {
-    if (!store || !facetQueryResult) {
-      return { visibleNodes: [] as GraphNode[], visibleNodeIds: new Set<string>() };
-    }
-    const filtering = hasActiveFacets(facets);
-    if (!filtering) {
-      const ids = new Set<string>();
-      for (let i = 0; i < store.characters.length; i++) ids.add(store.characters[i].id);
-      return { visibleNodes: store.characters, visibleNodeIds: ids };
-    }
-
-    const mask = facetQueryResult.finalMask;
-    const arr: GraphNode[] = [];
-    const ids = new Set<string>();
-    for (let i = 0; i < store.characters.length; i++) {
-      if (isBitSet(mask, i)) {
-        arr.push(store.characters[i]);
-        ids.add(store.characters[i].id);
-      }
-    }
-    return { visibleNodes: arr, visibleNodeIds: ids };
-  }, [store, facetQueryResult, facets]);
+  const activeFacetMask = facetQueryResult?.facetMask ?? null;
+  const visibleCount = facetQueryResult?.out.total ?? store?.characters.length ?? 0;
 
   const selectNode = useCallback(
     (node: GraphNode | null, pushHistory = true) => {
@@ -214,13 +192,21 @@ export default function App() {
   }, []);
 
   const handleSurpriseMe = useCallback(() => {
-    const pool = visibleNodes.length > 0 ? visibleNodes : store?.characters || [];
+    if (!store) return;
+    let pool: GraphNode[] = store.characters;
+    if (activeFacetMask) {
+      const filtered: GraphNode[] = [];
+      for (let i = 0; i < store.characters.length; i++) {
+        if (isBitSet(activeFacetMask, i)) filtered.push(store.characters[i]);
+      }
+      if (filtered.length > 0) pool = filtered;
+    }
     const pick = pickUniformRandomNode(pool, selectedNodeId);
     if (pick) {
       setActiveView('map');
       selectNode(pick);
     }
-  }, [visibleNodes, store, selectedNodeId, selectNode]);
+  }, [store, activeFacetMask, selectedNodeId, selectNode]);
 
   const handleFilterByCluster = useCallback(
     (clusterId: string) => {
@@ -428,8 +414,8 @@ export default function App() {
               <PreGraphCanvas
                 ref={canvasRef}
                 store={store}
-                visibleNodes={visibleNodes}
-                visibleNodeIds={visibleNodeIds}
+                facetMask={activeFacetMask}
+                visibleCount={visibleCount}
                 selectedNodeId={selectedNodeId}
                 hoveredNodeId={hoveredNodeId}
                 onSelectNode={(nd) => selectNode(nd)}
@@ -521,7 +507,7 @@ export default function App() {
             >
               <DirectoryView
                 store={store}
-                facetMask={hasActiveFacets(facets) ? facetQueryResult!.finalMask : null}
+                facetMask={activeFacetMask}
                 onSelectNode={(nd) => {
                   setActiveView('map');
                   selectNode(nd);
