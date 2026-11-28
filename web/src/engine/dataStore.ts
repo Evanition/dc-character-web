@@ -229,7 +229,7 @@ export async function loadAndPrepareStore(
   const tFetch0 = performance.now();
   onProgress?.(0, 0, 'Loading DC characters…');
 
-  const response = await fetch('/data/dc_graph.json');
+  const response = await fetch(`${import.meta.env.BASE_URL}data/dc_graph.json`);
   if (!response.ok) {
     throw new Error(`Could not load character data (${response.status})`);
   }
@@ -772,7 +772,7 @@ let profilesCache: Record<string, CharacterProfilePatch> | null = null;
 export async function loadCharacterProfile(id: string): Promise<CharacterProfilePatch | null> {
   if (profilesCache) return profilesCache[id] ?? null;
   if (!profilesPromise) {
-    profilesPromise = fetch('/data/dc_profiles.json')
+    profilesPromise = fetch(`${import.meta.env.BASE_URL}data/dc_profiles.json`)
       .then((res) => (res.ok ? res.json() : {}))
       .then((data) => {
         profilesCache = data as Record<string, CharacterProfilePatch>;
