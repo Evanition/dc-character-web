@@ -370,24 +370,25 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       });
     }, [renderNodes, posX, posY, selectedNodeId, shortestPathNodeSet, largeLabels]);
 
-    // Separate PreLabel index for the 22 Constellation Cluster Titles so they NEVER overlap!
+    // Separate PreLabel index for Story Group titles with generous padding so overview stays calm
     const clusterLabelIndex: PreparedLabels = useMemo(() => {
       const items = store.clusters.map((cl, idx) => {
-        const shortName = cl.name.length > 30 ? `${cl.name.slice(0, 28)}…` : cl.name;
+        const shortName = cl.name.split('(')[0].trim();
+        const clipped = shortName.length > 24 ? `${shortName.slice(0, 22)}…` : shortName;
         return {
           id: idx,
           x: cl.x,
-          y: cl.y - cl.r * 0.52,
-          width: Math.max(96, shortName.length * (largeLabels ? 7.2 : 6.4) + 18),
-          height: largeLabels ? 20 : 17,
+          y: cl.y,
+          width: Math.max(90, clipped.length * (largeLabels ? 7.4 : 6.6) + 16),
+          height: largeLabels ? 22 : 18,
           priority: cl.count,
         };
       });
       return prepareLabels(items, null, {
         gridRes: 16,
-        padding: 8,
-        markerGap: 2,
-        maxPlaced: 32,
+        padding: 24,
+        markerGap: 0,
+        maxPlaced: 12,
       });
     }, [store.clusters, largeLabels]);
 
@@ -617,7 +618,7 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       let rafId = 0;
       const marqueeSet = new Set(marqueeSelectedIds);
 
-      const render = (now: number) => {
+      const render = () => {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const w = viewport.width;
         const h = viewport.height;
@@ -636,59 +637,15 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         ctx.save();
         ctx.scale(dpr, dpr);
 
-        // 1. Deep Codex Void Backdrop + subtle radial vignette
+        // 1. Calm Deep Void Backdrop
         ctx.fillStyle = '#050409';
         ctx.fillRect(0, 0, w, h);
 
         const bgGrad = ctx.createRadialGradient(w * 0.5, h * 0.5, 40, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
-        bgGrad.addColorStop(0, 'rgba(26, 20, 42, 0.34)');
-        bgGrad.addColorStop(0.6, 'rgba(9, 8, 16, 0.12)');
+        bgGrad.addColorStop(0, 'rgba(22, 18, 36, 0.28)');
         bgGrad.addColorStop(1, 'rgba(4, 3, 8, 0.72)');
         ctx.fillStyle = bgGrad;
         ctx.fillRect(0, 0, w, h);
-
-        // Subtle astrolabe celestial rings & Oculus Aeternus ambient easter egg
-        if (!compact) {
-          ctx.save();
-          ctx.translate(w * 0.5, h * 0.5);
-          ctx.strokeStyle = 'rgba(212, 168, 83, 0.045)';
-          ctx.lineWidth = 1;
-          const r1 = Math.min(w, h) * 0.36;
-          const r2 = Math.min(w, h) * 0.48;
-          ctx.beginPath();
-          ctx.arc(0, 0, r1, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.setLineDash([4, 8]);
-          ctx.beginPath();
-          ctx.arc(0, 0, r2, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          // Subtle Oculus Aeternus blink in upper-right void corner
-          if (!reducedMotion) {
-            const blinkCycle = (now % 9000) / 9000;
-            const lidOpen = blinkCycle > 0.94 ? Math.abs(Math.sin(((blinkCycle - 0.94) / 0.06) * Math.PI)) : 1;
-            const ox = w * 0.44;
-            const oy = -h * 0.41;
-            ctx.save();
-            ctx.translate(ox, oy);
-            ctx.globalAlpha = 0.16;
-            ctx.strokeStyle = '#d4a853';
-            ctx.beginPath();
-            ctx.moveTo(-14, 0);
-            ctx.quadraticCurveTo(0, -8 * lidOpen, 14, 0);
-            ctx.quadraticCurveTo(0, 8 * lidOpen, -14, 0);
-            ctx.stroke();
-            if (lidOpen > 0.25) {
-              ctx.fillStyle = '#edd08a';
-              ctx.beginPath();
-              ctx.arc(0, 0, 2.2 * lidOpen, 0, Math.PI * 2);
-              ctx.fill();
-            }
-            ctx.restore();
-          }
-          ctx.restore();
-        }
 
         const halfW = w * 0.5;
         const halfH = h * 0.5;
@@ -704,8 +661,8 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         ctx.scale(zoom, zoom);
         ctx.translate(-cam.cx, -cam.cy);
 
-        // 2. Constellation Cluster Nebulae (Map mode only)
-        if (layoutMode === 'constellation' && store.clusters.length > 0) {
+        // 2. Soft Cluster Nebulae (no noisy dashed rings)
+        if (layoutMode === 'constellation' && store.clusters.length > 0 && !selectedNodeId) {
           for (let i = 0; i < store.clusters.length; i++) {
             const cl: ClusterSummary = store.clusters[i];
             if (
@@ -716,22 +673,13 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
             ) {
               continue;
             }
-            const grad = ctx.createRadialGradient(cl.x, cl.y, cl.r * 0.08, cl.x, cl.y, cl.r);
-            grad.addColorStop(0, `${cl.color}18`);
-            grad.addColorStop(0.65, `${cl.color}08`);
+            const grad = ctx.createRadialGradient(cl.x, cl.y, cl.r * 0.05, cl.x, cl.y, cl.r * 0.9);
+            grad.addColorStop(0, `${cl.color}12`);
             grad.addColorStop(1, 'rgba(0,0,0,0)');
             ctx.fillStyle = grad;
             ctx.beginPath();
-            ctx.arc(cl.x, cl.y, cl.r, 0, Math.PI * 2);
+            ctx.arc(cl.x, cl.y, cl.r * 0.9, 0, Math.PI * 2);
             ctx.fill();
-
-            ctx.strokeStyle = `${cl.color}28`;
-            ctx.lineWidth = Math.max(0.7, 1.1 / zoom);
-            ctx.setLineDash([6 / zoom, 6 / zoom]);
-            ctx.beginPath();
-            ctx.arc(cl.x, cl.y, cl.r * 0.92, 0, Math.PI * 2);
-            ctx.stroke();
-            ctx.setLineDash([]);
           }
         }
 
@@ -856,8 +804,13 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         ctx.globalAlpha = 1;
         ctx.restore(); // End world transform
 
-        // 5. Screen-Space Cluster Titles via PreLabel (100% zero-overlap!)
-        if (layoutMode === 'constellation' && zoom < 1.15 && store.clusters.length > 0) {
+        // 5. Mutually-exclusive Labels so the map is NEVER cluttered:
+        //    - Zoomed-out overview (no selection): show only well-spaced Story Group titles (no dark boxes)
+        //    - Zoomed-in OR character focused OR Tree View: show only clean, deduplicated character labels
+        const showClusterOverview =
+          layoutMode === 'constellation' && !hasFocus && zoom < 0.72 && store.clusters.length > 0;
+
+        if (showClusterOverview) {
           const clBufs = clusterLabelBuffersRef.current;
           const clPlaced = placeLabels(
             clusterLabelIndex,
@@ -867,97 +820,101 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
             viewY1,
             w,
             h,
-            24,
+            9,
             clBufs.outIds,
             clBufs.outScreenXY,
-            8
+            24
           );
           if (clPlaced > 0) {
             ctx.save();
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
-            ctx.font = `600 ${largeLabels ? 11 : 10}px "Cinzel", Georgia, serif`;
-            const boxH = largeLabels ? 20 : 17;
+            ctx.font = `600 ${largeLabels ? 11.5 : 10.5}px "Cinzel", Georgia, serif`;
+            ctx.shadowColor = 'rgba(5, 4, 9, 0.95)';
+            ctx.shadowBlur = 6;
+            const boxH = largeLabels ? 22 : 18;
             for (let i = 0; i < clPlaced; i++) {
               const cl = store.clusters[clBufs.outIds[i]];
               if (!cl) continue;
               const lx = clBufs.outScreenXY[i * 2];
               const ly = clBufs.outScreenXY[i * 2 + 1];
-              const rawTitle = cl.name.length > 30 ? `${cl.name.slice(0, 28)}…` : cl.name;
-              const title = rawTitle.toUpperCase();
-              const tw = ctx.measureText(title).width;
-              const bw = tw + 14;
-              ctx.fillStyle = 'rgba(5, 4, 9, 0.80)';
-              ctx.fillRect(lx, ly, bw, boxH);
-              ctx.strokeStyle = `${cl.color}66`;
-              ctx.lineWidth = 1;
-              ctx.strokeRect(lx, ly, bw, boxH);
+              const shortName = cl.name.split('(')[0].trim();
+              const title = (shortName.length > 24 ? `${shortName.slice(0, 22)}…` : shortName).toUpperCase();
               ctx.fillStyle = highContrast ? '#f2ebdc' : '#edd08a';
-              ctx.fillText(title, lx + 7, ly + boxH * 0.5 + 0.5);
+              ctx.fillText(title, lx + 4, ly + boxH * 0.5);
             }
             ctx.restore();
           }
-        }
+        } else {
+          // Character labels (zero-overlap via PreLabel, deduplicated by display name)
+          const tLbl0 = performance.now();
+          const maxLabels = compact ? 18 : layoutMode === 'dag' ? 42 : hasFocus ? 28 : zoom > 1.4 ? 32 : 18;
+          const outBufs = labelBuffersRef.current;
+          const placed = placeLabels(
+            labelIndex,
+            viewX0,
+            viewY0,
+            viewX1,
+            viewY1,
+            w,
+            h,
+            maxLabels,
+            outBufs.outIds,
+            outBufs.outScreenXY,
+            largeLabels ? 8 : 7
+          );
+          store.telemetry.lastLabelPlaceMs = performance.now() - tLbl0;
 
-        // 6. Hot Phase: PreLabel Zero-Overlap Priority Labels (8x8 occupancy bitmasks!)
-        const tLbl0 = performance.now();
-        const maxLabels = compact ? 24 : layoutMode === 'dag' ? 64 : zoom > 1.2 ? 56 : zoom > 0.5 ? 36 : 20;
-        const outBufs = labelBuffersRef.current;
-        const placed = placeLabels(
-          labelIndex,
-          viewX0,
-          viewY0,
-          viewX1,
-          viewY1,
-          w,
-          h,
-          maxLabels,
-          outBufs.outIds,
-          outBufs.outScreenXY
-        );
-        store.telemetry.lastLabelPlaceMs = performance.now() - tLbl0;
+          if (placed > 0) {
+            ctx.save();
+            const fontSize = largeLabels ? 12 : 11;
+            ctx.font = `500 ${fontSize}px "Space Grotesk", system-ui, sans-serif`;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            const seenNames = new Set<string>();
 
-        if (placed > 0) {
-          ctx.save();
-          const fontSize = largeLabels ? 12 : 10.5;
-          ctx.font = `500 ${fontSize}px "Space Grotesk", system-ui, sans-serif`;
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
+            for (let i = 0; i < placed; i++) {
+              const nodeIdx = outBufs.outIds[i];
+              const nd = renderNodes[nodeIdx];
+              if (!nd) continue;
 
-          for (let i = 0; i < placed; i++) {
-            const nodeIdx = outBufs.outIds[i];
-            const nd = renderNodes[nodeIdx];
-            if (!nd) continue;
-            // When focused, prioritize showing labels for selected/hovered/path/neighbor nodes
-            const isSpecial =
-              nd.id === selectedNodeId ||
-              nd.id === hoveredNodeId ||
-              shortestPathNodeSet.has(nd.id) ||
-              focusedNeighborSet.has(nd.id);
-            if (hasFocus && !isSpecial && zoom < 1.35) continue;
+              const isSpecial =
+                nd.id === selectedNodeId ||
+                nd.id === hoveredNodeId ||
+                shortestPathNodeSet.has(nd.id) ||
+                focusedNeighborSet.has(nd.id);
 
-            const lx = outBufs.outScreenXY[i * 2];
-            const ly = outBufs.outScreenXY[i * 2 + 1];
-            const label = nd.name.length > 26 ? `${nd.name.slice(0, 24)}…` : nd.name;
-            const tw = ctx.measureText(label).width;
-            const boxW = tw + 12;
-            const boxH = largeLabels ? 20 : 16;
+              // When a character is focused, hide unrelated background labels completely
+              if (hasFocus && !isSpecial) continue;
 
-            ctx.fillStyle = isSpecial ? 'rgba(18, 16, 28, 0.94)' : 'rgba(8, 7, 13, 0.84)';
-            ctx.fillRect(lx, ly, boxW, boxH);
-            ctx.strokeStyle =
-              nd.id === selectedNodeId
-                ? '#edd08a'
-                : isSpecial
-                ? 'rgba(212, 168, 83, 0.55)'
-                : 'rgba(212, 168, 83, 0.22)';
-            ctx.lineWidth = isSpecial ? 1.2 : 0.8;
-            ctx.strokeRect(lx, ly, boxW, boxH);
+              // Avoid showing 5 identical "Batman" pills on screen unless it's the selected/hovered node
+              const nameKey = nd.name.toLowerCase();
+              if (!isSpecial && seenNames.has(nameKey)) continue;
+              seenNames.add(nameKey);
 
-            ctx.fillStyle = nd.id === selectedNodeId ? '#edd08a' : '#f2ebdc';
-            ctx.fillText(label, lx + 6, ly + boxH * 0.5 + 0.5);
+              const lx = outBufs.outScreenXY[i * 2];
+              const ly = outBufs.outScreenXY[i * 2 + 1];
+              const label = nd.name.length > 24 ? `${nd.name.slice(0, 22)}…` : nd.name;
+              const tw = ctx.measureText(label).width;
+              const boxW = tw + 12;
+              const boxH = largeLabels ? 20 : 17;
+
+              ctx.fillStyle = nd.id === selectedNodeId ? 'rgba(24, 20, 36, 0.96)' : 'rgba(9, 8, 15, 0.86)';
+              ctx.fillRect(lx, ly, boxW, boxH);
+              ctx.strokeStyle =
+                nd.id === selectedNodeId
+                  ? '#edd08a'
+                  : isSpecial
+                  ? 'rgba(212, 168, 83, 0.45)'
+                  : 'rgba(212, 168, 83, 0.2)';
+              ctx.lineWidth = nd.id === selectedNodeId ? 1.2 : 0.8;
+              ctx.strokeRect(lx, ly, boxW, boxH);
+
+              ctx.fillStyle = nd.id === selectedNodeId ? '#edd08a' : '#f2ebdc';
+              ctx.fillText(label, lx + 6, ly + boxH * 0.5 + 0.5);
+            }
+            ctx.restore();
           }
-          ctx.restore();
         }
 
         ctx.restore();
@@ -1202,68 +1159,94 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
           </div>
         )}
 
-        {/* Cursor-Proximate Node or Edge Hover Tooltip */}
+        {/* Cursor-Proximate Node or Edge Hover Tooltip with Portrait Preview */}
         {(hoveredNode || hoveredEdge) && (
           <div
-            className="cn-plate cn-reticle pointer-events-none absolute z-30 max-w-[270px] px-3 py-2 shadow-2xl"
+            className="cn-plate cn-reticle pointer-events-none absolute z-30 max-w-[290px] px-3 py-2.5 shadow-2xl"
             style={{
-              left: Math.min(viewport.width - 285, Math.max(12, tooltipPos.x + 16)),
-              top: Math.min(viewport.height - 135, Math.max(12, tooltipPos.y + 16)),
+              left: Math.min(viewport.width - 305, Math.max(12, tooltipPos.x + 16)),
+              top: Math.min(viewport.height - 140, Math.max(12, tooltipPos.y + 16)),
             }}
           >
             {hoveredNode ? (
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-display truncate text-xs font-semibold text-[#f2ebdc]">
-                    {hoveredNode.name}
-                  </span>
-                  <span
-                    className={`shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[10px] uppercase ${
-                      ALIGNMENT_META[hoveredNode.alignment]?.badgeClass || ''
-                    }`}
-                  >
-                    {ALIGNMENT_META[hoveredNode.alignment]?.label}
-                  </span>
-                </div>
-                {hoveredNode.realName && hoveredNode.realName !== hoveredNode.name && (
-                  <div className="truncate text-[11px] text-[#bfb49e]">{hoveredNode.realName}</div>
-                )}
-                <div className="font-mono-tech flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[#bfb49e]">
-                  <span>{hoveredNode.universe || 'DC Multiverse'}</span>
-                  {hoveredNode.debutYear && <span>· {hoveredNode.debutYear}</span>}
-                  <span className="text-[#edd08a]">· {hoveredNode.degree || 0} connections</span>
-                </div>
-                {hoveredNode.clusterName && (
-                  <div className="truncate text-[10px] text-[#d4a853]/90">
-                    Group: {hoveredNode.clusterName}
-                  </div>
-                )}
-              </div>
-            ) : hoveredEdge ? (
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#f2ebdc]">
-                  <span
-                    className="h-2 w-2 rounded-full"
-                    style={{ backgroundColor: CATEGORY_META[hoveredEdge.category]?.color || '#d4a853' }}
+              <div className="flex items-start gap-2.5">
+                {hoveredNode.thumbnail ? (
+                  <img
+                    src={hoveredNode.thumbnail}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    className="h-12 w-12 shrink-0 rounded-[2px] border border-[#d4a853]/35 bg-[#12101c] object-cover object-top"
                   />
-                  <span>{hoveredEdge.label || CATEGORY_META[hoveredEdge.category]?.label}</span>
-                </div>
-                <div className="font-mono-tech text-[10px] text-[#bfb49e]">
-                  {store.nodeById.get(
-                    typeof hoveredEdge.source === 'string' ? hoveredEdge.source : hoveredEdge.source.id
-                  )?.name || ''}{' '}
-                  →{' '}
-                  {store.nodeById.get(
-                    typeof hoveredEdge.target === 'string' ? hoveredEdge.target : hoveredEdge.target.id
-                  )?.name || ''}
-                </div>
-                {hoveredEdge.evidence && (
-                  <div className="line-clamp-2 text-[10px] italic text-[#847a68]">
-                    {hoveredEdge.evidence}
+                ) : (
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[2px] border border-[#d4a853]/30 bg-[#12101c] font-display text-base text-[#d4a853]">
+                    {hoveredNode.name.charAt(0)}
                   </div>
                 )}
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display truncate text-xs font-semibold text-[#f2ebdc]">
+                      {hoveredNode.name}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] uppercase ${
+                        ALIGNMENT_META[hoveredNode.alignment]?.badgeClass || ''
+                      }`}
+                    >
+                      {ALIGNMENT_META[hoveredNode.alignment]?.label}
+                    </span>
+                  </div>
+                  {hoveredNode.realName && hoveredNode.realName !== hoveredNode.name && (
+                    <div className="truncate text-[11px] text-[#bfb49e]">{hoveredNode.realName}</div>
+                  )}
+                  <div className="font-mono-tech flex flex-wrap items-center gap-x-1.5 text-[10px] text-[#bfb49e]">
+                    <span>{hoveredNode.universe || 'DC Multiverse'}</span>
+                    {hoveredNode.debutYear && <span>· {hoveredNode.debutYear}</span>}
+                    <span className="text-[#edd08a]">· {hoveredNode.degree || 0} links</span>
+                  </div>
+                </div>
               </div>
-            ) : null}
+            ) : hoveredEdge ? (() => {
+              const sNode = store.nodeById.get(
+                typeof hoveredEdge.source === 'string' ? hoveredEdge.source : hoveredEdge.source.id
+              );
+              const tNode = store.nodeById.get(
+                typeof hoveredEdge.target === 'string' ? hoveredEdge.target : hoveredEdge.target.id
+              );
+              return (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-[#f2ebdc]">
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: CATEGORY_META[hoveredEdge.category]?.color || '#d4a853' }}
+                    />
+                    <span className="truncate">
+                      {hoveredEdge.label || CATEGORY_META[hoveredEdge.category]?.label}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {sNode?.thumbnail && (
+                      <img
+                        src={sNode.thumbnail}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="h-8 w-8 shrink-0 rounded-[2px] border border-[#d4a853]/30 object-cover object-top"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1 truncate text-[11px] text-[#bfb49e]">
+                      {sNode?.name || ''} → {tNode?.name || ''}
+                    </div>
+                    {tNode?.thumbnail && (
+                      <img
+                        src={tNode.thumbnail}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="h-8 w-8 shrink-0 rounded-[2px] border border-[#d4a853]/30 object-cover object-top"
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })() : null}
           </div>
         )}
 
