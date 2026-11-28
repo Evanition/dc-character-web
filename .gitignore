@@ -1,0 +1,19 @@
+# Dependencies & build output
+node_modules/
+web/dist/
+*.tsbuildinfo
+
+# Python / local caches & raw scrape database (>100MB)
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/*.sqlite
+data/*.sqlite-journal
+data/*.xml
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.env
+.env.local

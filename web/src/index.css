@@ -1,0 +1,172 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+
+    /* Void & Obsidian Strata */
+    --cn-void-abyss: #050409;
+    --cn-folio-obsidian: #0b0a12;
+    --cn-plate-basalt: #12101c;
+    --cn-plate-elevated: #1b1829;
+    --cn-scrim-eclipse: rgba(4, 3, 8, 0.86);
+
+    /* Etched Brass & Hairlines */
+    --cn-rule-faint: rgba(212, 168, 83, 0.14);
+    --cn-rule-brass: rgba(212, 168, 83, 0.34);
+    --cn-rule-bright: rgba(237, 208, 138, 0.72);
+    --cn-electrum: #d4a853;
+    --cn-electrum-bright: #edd08a;
+    --cn-electrum-wash: rgba(212, 168, 83, 0.12);
+
+    /* Ink Hierarchy */
+    --cn-ink-bone: #f2ebdc;
+    --cn-ink-vellum: #bfb49e;
+    --cn-ink-ash: #847a68;
+    --cn-ink-soot: #554e43;
+
+    /* Arcane Mineral Semantic Pigments */
+    --cn-malachite: #4ec995;
+    --cn-verdigris: #5cc8d7;
+    --cn-tyrian: #de6fa1;
+    --cn-gold: #e3b254;
+    --cn-cinnabar: #e05a5a;
+    --cn-amethyst: #a780ec;
+    --cn-pewter: #969084;
+
+    /* Font Stacks */
+    --cn-font-display: "Cinzel", Georgia, "Times New Roman", serif;
+    --cn-font-editorial: "Cormorant Garamond", Georgia, serif;
+    --cn-font-ui: "Space Grotesk", Inter, system-ui, -apple-system, sans-serif;
+    --cn-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--cn-void-abyss);
+    color: var(--cn-ink-bone);
+    font-family: var(--cn-font-ui);
+    overflow-x: hidden;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #08070d;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(212, 168, 83, 0.28);
+    border-radius: 1px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(237, 208, 138, 0.55);
+  }
+}
+
+@layer components {
+  .font-display {
+    font-family: var(--cn-font-display);
+  }
+  .font-editorial {
+    font-family: var(--cn-font-editorial);
+  }
+  .font-ui {
+    font-family: var(--cn-font-ui);
+  }
+  .font-mono-tech {
+    font-family: var(--cn-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Faint celestial coordinate grid backdrop */
+  .cn-graticule {
+    background-image:
+      linear-gradient(to right, rgba(212, 168, 83, 0.035) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(212, 168, 83, 0.035) 1px, transparent 1px);
+    background-size: 48px 48px;
+  }
+
+  /* Rectilinear Codex surface with hairline brass rim */
+  .cn-plate {
+    background-color: rgba(11, 10, 18, 0.94);
+    border: 1px solid rgba(212, 168, 83, 0.24);
+    box-shadow:
+      inset 0 1px 0 rgba(237, 208, 138, 0.06),
+      0 18px 42px -12px rgba(2, 2, 6, 0.85);
+  }
+
+  .cn-inset-plate {
+    background-color: rgba(18, 16, 28, 0.85);
+    border: 1px solid rgba(212, 168, 83, 0.16);
+  }
+
+  /* Corner reticle bracket pseudo-accents (safe alongside Tailwind position utilities) */
+  .cn-reticle {
+    position: relative;
+  }
+  .cn-reticle::before,
+  .cn-reticle::after {
+    content: "";
+    position: absolute;
+    width: 7px;
+    height: 7px;
+    pointer-events: none;
+    border-color: rgba(237, 208, 138, 0.62);
+    border-style: solid;
+  }
+  .cn-reticle::before {
+    top: -1px;
+    left: -1px;
+    border-width: 1.5px 0 0 1.5px;
+  }
+  .cn-reticle::after {
+    right: -1px;
+    bottom: -1px;
+    border-width: 0 1.5px 1.5px 0;
+  }
+}
+
+/* Subtle range input trim in electrum gold */
+input[type="checkbox"] {
+  accent-color: #d4a853;
+}
+
+/* Global visible keyboard focus ring for accessibility */
+:focus-visible {
+  outline: 2px solid #edd08a;
+  outline-offset: 2px;
+}
+
+/* Respect explicit Reduce Motion preference */
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+
+/* High-contrast surface, border, and readable text boost */
+[data-high-contrast="true"] {
+  color-scheme: dark;
+}
+[data-high-contrast="true"] .cn-plate,
+[data-high-contrast="true"] .cn-inset-plate {
+  border-color: rgba(237, 208, 138, 0.58) !important;
+  background-color: rgba(8, 7, 15, 0.96) !important;
+}
+[data-high-contrast="true"] .text-\[\#9e93ab\],
+[data-high-contrast="true"] .text-\[\#7f748d\],
+[data-high-contrast="true"] .text-\[\#b8aec4\],
+[data-high-contrast="true"] .text-\[\#8e839c\],
+[data-high-contrast="true"] .text-\[\#ada28e\],
+[data-high-contrast="true"] .text-\[\#bfb49e\],
+[data-high-contrast="true"] .text-\[\#b5ae9e\] {
+  color: #efe7d6 !important;
+}
+input[type="range"] {
+  accent-color: #d4a853;
+}
