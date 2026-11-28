@@ -1,5 +1,21 @@
 import { prepareFacets, createFacetOutput, queryFacets, type PreparedFacets, type FacetOutput } from 'pre-suite/prefacet';
-import { prepareGrep, createSearchOutput, searchSubstring, searchRegex, type PreparedGrep, type SearchOutput } from 'pre-suite/pregrep';
+import {
+  prepareGrep,
+  createSearchOutput,
+  searchSubstring,
+  searchRegex,
+  searchSubstringToMask,
+  searchRegexToMask,
+  andBitmasks,
+  type PreparedGrep,
+  type SearchOutput,
+} from 'pre-suite/pregrep';
+import {
+  prepareGraph,
+  areConnected,
+  shortestPath,
+  type PreparedGraph,
+} from 'pre-suite/pregraph';
 import { packRows, openSlab, sortSlabByColumn, type SlabReader, type SortDirection } from 'pre-suite/workerslab';
 import { prepareTimeline, type PreparedTimeline } from 'pre-suite/pretimeline';
 import type {
@@ -18,11 +34,13 @@ export interface EngineTelemetry {
   preFacetMs: number;
   preGrepCharMs: number;
   preGrepEdgeMs: number;
+  preGraphMs: number;
   workerSlabMs: number;
   preTimelineMs: number;
   totalPrepareMs: number;
   lastFacetQueryMs: number;
   lastGrepQueryMs: number;
+  lastPathQueryMs: number;
   lastSlabSortMs: number;
   lastHitTestMs: number;
   lastLabelPlaceMs: number;
@@ -56,6 +74,16 @@ export const ERA_LABELS: { id: ComicEra; label: string; years: string }[] = [
   { id: 'modern', label: 'Modern Age', years: '1986–2010' },
   { id: 'new52plus', label: 'New 52 & Beyond', years: '2011–2026' },
 ];
+
+export const RELATION_CATEGORY_TO_TYPE: Record<RelationCategory, number> = {
+  familial: 0,
+  friendship: 1,
+  romantic: 2,
+  mentorship: 3,
+  rivalry: 4,
+  affiliation: 5,
+  other: 6,
+};
 
 export const DIRECTORY_SCHEMA = {
   idx: 'u32',
@@ -121,22 +149,33 @@ export interface PreSuiteStore {
   /** Fast O(1) lookups */
   nodeById: Map<string, GraphNode>;
   charIndexById: Map<string, number>;
+  /** Index into allNodes (0 .. characters.length - 1 matches charIndexById) */
+  nodeIndexById: Map<string, number>;
   neighborsById: Map<string, NeighborEntry[]>;
 
   /** PreFacet compiled index + dimension value lookup tables */
   facetIndex: PreparedFacets;
   facetOut: FacetOutput;
+  /** Active PreFacet bitmask (null when no facet filters are active) for direct passthrough to PreHit/PreLabel/PreBatch2D */
+  activeFacetMask: Uint32Array | null;
+  /** Number of 32-bit words needed to cover characters.length */
+  charMaskWords: number;
   universeLabels: string[];
   clusterLabels: string[];
   clusterIds: string[];
   statusLabels: string[];
   identityLabels: string[];
 
-  /** PreGrep compiled trigram indices */
+  /** PreGrep compiled trigram indices + reusable bitmask scratch buffers */
   charGrep: PreparedGrep;
   charGrepOut: SearchOutput;
+  charGrepMask: Uint32Array;
+  combinedMask: Uint32Array;
   edgeGrep: PreparedGrep;
   edgeGrepOut: SearchOutput;
+
+  /** PreGraph compiled flat-CSR graph for O(1) compId early-reject & zero-alloc Bi-BFS */
+  graph: PreparedGraph;
 
   /** WorkerSlab columnar directory for 33,776 characters */
   directorySlab: SlabReader<DirectorySchema>;
@@ -169,6 +208,16 @@ export function getTimelineLane(universe?: string): number {
   if (u.includes('arrow') || u.includes('earth-1') || u.includes('earth-prime') || u.includes('dc extended') || u.includes('smallville') || u.includes('gotham tv') || u.includes('nolanverse')) return 5;
   if (u.includes('earth-') || u.includes('injustice') || u.includes('flashpoint') || u.includes('kingdom come') || u.includes('dark multiverse') || u.includes('amalgam') || u.includes('tangent')) return 6;
   return 7;
+}
+
+export function categoriesToEdgeTypeMask(allowedCategories?: Set<RelationCategory>): number {
+  if (!allowedCategories) return -1;
+  let mask = 0;
+  for (const cat of allowedCategories) {
+    const bit = RELATION_CATEGORY_TO_TYPE[cat];
+    if (bit !== undefined) mask |= 1 << bit;
+  }
+  return mask;
 }
 
 function hydrateDataset(raw: GraphDataset): GraphDataset {
@@ -277,12 +326,15 @@ export async function loadAndPrepareStore(
 
   const nodeById = new Map<string, GraphNode>();
   const charIndexById = new Map<string, number>();
+  const nodeIndexById = new Map<string, number>();
   for (let i = 0; i < characters.length; i++) {
     nodeById.set(characters[i].id, characters[i]);
     charIndexById.set(characters[i].id, i);
+    nodeIndexById.set(characters[i].id, i);
   }
   for (let i = 0; i < organizations.length; i++) {
     nodeById.set(organizations[i].id, organizations[i]);
+    nodeIndexById.set(organizations[i].id, characters.length + i);
   }
 
   const neighborsById = new Map<string, NeighborEntry[]>();
@@ -315,6 +367,7 @@ export async function loadAndPrepareStore(
   // 1. Cold Phase: PreFacet (Zero-alloc Bitset Cross-Filtering + Prefix-XOR Continuous Ranges)
   const tFacet0 = performance.now();
   const n = characters.length;
+  const charMaskWords = (n + 31) >>> 5;
 
   // Build top-15 universes + "Other" (16 values max so bitmask fits cleanly in 32-bit int!)
   const uniCounts = new Map<string, number>();
@@ -425,7 +478,7 @@ export async function loadAndPrepareStore(
   queryFacets(facetIndex, null, facetOut);
   const tFacet1 = performance.now();
 
-  // 2. Cold Phase: PreGrep for all 33,776 characters
+  // 2. Cold Phase: PreGrep for all 33,776 characters (+ reusable bitmask scratch)
   const tGrepChar0 = performance.now();
   const charLines = new Array<string>(n);
   for (let i = 0; i < n; i++) {
@@ -435,6 +488,8 @@ export async function loadAndPrepareStore(
   }
   const charGrep = prepareGrep(charLines);
   const charGrepOut = createSearchOutput(charLines.length);
+  const charGrepMask = new Uint32Array(charMaskWords);
+  const combinedMask = new Uint32Array(charMaskWords);
   const tGrepChar1 = performance.now();
 
   // 3. Cold Phase: PreGrep for all 53,091 relationship edges
@@ -452,7 +507,36 @@ export async function loadAndPrepareStore(
   const edgeGrepOut = createSearchOutput(edgeLines.length);
   const tGrepEdge1 = performance.now();
 
-  // 4. Cold Phase: WorkerSlab columnar directory
+  // 4. Cold Phase: PreGraph flat-CSR graph (O(1) compId early-reject + Bi-BFS)
+  const tGraph0 = performance.now();
+  const edgeSources = new Uint32Array(relEdges.length);
+  const edgeTargets = new Uint32Array(relEdges.length);
+  const edgeTypes = new Uint8Array(relEdges.length);
+  let validRelEdges = 0;
+  for (let i = 0; i < relEdges.length; i++) {
+    const e = relEdges[i];
+    const sid = typeof e.source === 'string' ? e.source : e.source.id;
+    const tid = typeof e.target === 'string' ? e.target : e.target.id;
+    const u = nodeIndexById.get(sid);
+    const v = nodeIndexById.get(tid);
+    if (u === undefined || v === undefined) continue;
+    edgeSources[validRelEdges] = u;
+    edgeTargets[validRelEdges] = v;
+    edgeTypes[validRelEdges] = RELATION_CATEGORY_TO_TYPE[e.category] ?? 6;
+    validRelEdges++;
+  }
+  const graph = prepareGraph(
+    allNodes.length,
+    {
+      sources: edgeSources.subarray(0, validRelEdges),
+      targets: edgeTargets.subarray(0, validRelEdges),
+      types: edgeTypes.subarray(0, validRelEdges),
+    },
+    { directed: false }
+  );
+  const tGraph1 = performance.now();
+
+  // 5. Cold Phase: WorkerSlab columnar directory
   const tSlab0 = performance.now();
   const slabRows = new Array(n);
   for (let i = 0; i < n; i++) {
@@ -471,7 +555,7 @@ export async function loadAndPrepareStore(
   const directorySlab = openSlab(packed.descriptor);
   const tSlab1 = performance.now();
 
-  // 5. Cold Phase: PreTimeline (6-level LOD mipmap across 8 DC continuity lanes)
+  // 6. Cold Phase: PreTimeline (6-level LOD mipmap across 8 DC continuity lanes)
   const tTime0 = performance.now();
   const spans: Array<{ lane: number; start: number; end: number; colorId: number }> = [];
   const spanNodeIndices: number[] = [];
@@ -498,6 +582,7 @@ export async function loadAndPrepareStore(
     (tFacet1 - tFacet0) +
     (tGrepChar1 - tGrepChar0) +
     (tGrepEdge1 - tGrepEdge0) +
+    (tGraph1 - tGraph0) +
     (tSlab1 - tSlab0) +
     (tTime1 - tTime0);
 
@@ -512,9 +597,12 @@ export async function loadAndPrepareStore(
     clusters,
     nodeById,
     charIndexById,
+    nodeIndexById,
     neighborsById,
     facetIndex,
     facetOut,
+    activeFacetMask: null,
+    charMaskWords,
     universeLabels,
     clusterLabels,
     clusterIds,
@@ -522,8 +610,11 @@ export async function loadAndPrepareStore(
     identityLabels,
     charGrep,
     charGrepOut,
+    charGrepMask,
+    combinedMask,
     edgeGrep,
     edgeGrepOut,
+    graph,
     directorySlab,
     timeline,
     timelineSpanToNodeIdx,
@@ -533,11 +624,13 @@ export async function loadAndPrepareStore(
       preFacetMs: tFacet1 - tFacet0,
       preGrepCharMs: tGrepChar1 - tGrepChar0,
       preGrepEdgeMs: tGrepEdge1 - tGrepEdge0,
+      preGraphMs: tGraph1 - tGraph0,
       workerSlabMs: tSlab1 - tSlab0,
       preTimelineMs: tTime1 - tTime0,
       totalPrepareMs,
       lastFacetQueryMs: 0,
       lastGrepQueryMs: 0,
+      lastPathQueryMs: 0,
       lastSlabSortMs: 0,
       lastHitTestMs: 0,
       lastLabelPlaceMs: 0,
@@ -557,6 +650,16 @@ export interface FacetQueryState {
   identityMask: number;
   yearRange: [number, number] | null;
   degreeRange: [number, number] | null;
+}
+
+export interface FacetQueryResult {
+  out: FacetOutput;
+  /** Raw final bitmask from PreFacet (always populated). */
+  finalMask: Uint32Array;
+  /** Active bitmask for direct passthrough to PreHit / PreLabel / PreBatch2D, or null when unfiltered. */
+  facetMask: Uint32Array | null;
+  /** True when at least one facet filter is active. */
+  isFiltered: boolean;
 }
 
 export function createEmptyFacetQuery(): FacetQueryState {
@@ -588,7 +691,7 @@ export function hasActiveFacets(q: FacetQueryState): boolean {
 export function runFacetQuery(
   store: PreSuiteStore,
   q: FacetQueryState
-): { out: FacetOutput; finalMask: Uint32Array } {
+): FacetQueryResult {
   const t0 = performance.now();
   const out = queryFacets(
     store.facetIndex,
@@ -607,14 +710,75 @@ export function runFacetQuery(
   );
   store.telemetry.lastFacetQueryMs = performance.now() - t0;
   const finalMask = store.facetIndex._prefixMasks[store.facetIndex.totalDims - 1];
-  return { out, finalMask };
+  const isFiltered = hasActiveFacets(q);
+  const facetMask = isFiltered ? finalMask : null;
+  store.activeFacetMask = facetMask;
+  return { out, finalMask, facetMask, isFiltered };
+}
+
+/** Convenience accessor for the active PreFacet bitmask (null when unfiltered). */
+export function getActiveFacetMask(store: PreSuiteStore): Uint32Array | null {
+  return store.activeFacetMask;
 }
 
 export function isBitSet(mask: Uint32Array, idx: number): boolean {
   return ((mask[idx >>> 5] >>> (idx & 31)) & 1) !== 0;
 }
 
-/** Hot Phase: PreGrep character search (supports /regex/ syntax or fast trigram substring) */
+export interface CharacterMaskSearchResult {
+  bitmask: Uint32Array;
+  count: number;
+  elapsedMs: number;
+}
+
+/**
+ * Hot Phase: Zero-allocation bitset-native PreGrep character search.
+ * Writes ALL matching character indices directly into a reusable Uint32Array bitmask
+ * (no 400-match cap, zero Set<number> churn) and optionally intersects with `facetMask`
+ * via `andBitmasks`.
+ */
+export function runCharacterGrepMask(
+  store: PreSuiteStore,
+  query: string,
+  facetMask?: Uint32Array | null,
+  outMask?: Uint32Array
+): CharacterMaskSearchResult {
+  const trimmed = query.trim();
+  const targetMask = outMask || store.charGrepMask;
+  if (!trimmed) {
+    targetMask.fill(0);
+    return { bitmask: targetMask, count: 0, elapsedMs: 0 };
+  }
+
+  const t0 = performance.now();
+  let grepRes: { count: number; bitmask: Uint32Array };
+  if (trimmed.length >= 2 && trimmed.startsWith('/') && trimmed.endsWith('/')) {
+    const inner = trimmed.slice(1, -1);
+    try {
+      grepRes = searchRegexToMask(store.charGrep, new RegExp(inner, 'i'), targetMask);
+    } catch {
+      grepRes = searchSubstringToMask(store.charGrep, trimmed, targetMask);
+    }
+  } else {
+    grepRes = searchSubstringToMask(store.charGrep, trimmed, targetMask);
+  }
+
+  let finalRes = grepRes;
+  if (facetMask) {
+    const combinedDst = outMask || store.combinedMask;
+    finalRes = andBitmasks(grepRes.bitmask, facetMask, combinedDst);
+  }
+
+  const elapsedMs = performance.now() - t0;
+  store.telemetry.lastGrepQueryMs = elapsedMs;
+  return {
+    bitmask: finalRes.bitmask,
+    count: finalRes.count,
+    elapsedMs,
+  };
+}
+
+/** Hot Phase: PreGrep character search (supports /regex/ syntax or fast trigram substring, scores ALL matches) */
 export function runCharacterGrep(
   store: PreSuiteStore,
   query: string,
@@ -641,21 +805,63 @@ export function runCharacterGrep(
   const qLower = trimmed.toLowerCase();
   const count = out.count;
   const matches = out.matches;
-  const scored: Array<{ node: GraphNode; score: number }> = [];
-  const cap = Math.min(count, 400);
+  const effectiveLimit = Math.min(count, Math.max(0, limit));
+  if (effectiveLimit === 0) {
+    return { nodes: [], totalMatches: count, mode: out.mode, elapsedMs };
+  }
 
-  for (let i = 0; i < cap; i++) {
+  // Fast bounded top-K insertion when limit is small (scores ALL `count` matches without 400-match cap)
+  if (effectiveLimit <= 64) {
+    const topNodes: GraphNode[] = [];
+    const topScores: number[] = [];
+    let minScore = -Infinity;
+
+    for (let i = 0; i < count; i++) {
+      const node = store.characters[matches[i]];
+      const nameLower = node.name.toLowerCase();
+      let score = (node.degree || 0) * 1.2;
+      if (nameLower === qLower) score += 2000;
+      else if (nameLower.startsWith(qLower)) score += 900;
+      else if (nameLower.includes(qLower)) score += 350;
+
+      if (topNodes.length < effectiveLimit || score > minScore) {
+        let pos = topScores.length;
+        if (pos === effectiveLimit) pos--;
+        while (pos > 0 && topScores[pos - 1] < score) {
+          topScores[pos] = topScores[pos - 1];
+          topNodes[pos] = topNodes[pos - 1];
+          pos--;
+        }
+        topScores[pos] = score;
+        topNodes[pos] = node;
+        if (topScores.length === effectiveLimit) {
+          minScore = topScores[effectiveLimit - 1];
+        }
+      }
+    }
+
+    return {
+      nodes: topNodes,
+      totalMatches: count,
+      mode: out.mode,
+      elapsedMs,
+    };
+  }
+
+  // Full ranking across all `count` matches
+  const scored = new Array<{ node: GraphNode; score: number }>(count);
+  for (let i = 0; i < count; i++) {
     const node = store.characters[matches[i]];
     const nameLower = node.name.toLowerCase();
     let score = (node.degree || 0) * 1.2;
     if (nameLower === qLower) score += 2000;
     else if (nameLower.startsWith(qLower)) score += 900;
     else if (nameLower.includes(qLower)) score += 350;
-    scored.push({ node, score });
+    scored[i] = { node, score };
   }
   scored.sort((a, b) => b.score - a.score);
   return {
-    nodes: scored.slice(0, limit).map((s) => s.node),
+    nodes: scored.slice(0, effectiveLimit).map((s) => s.node),
     totalMatches: count,
     mode: out.mode,
     elapsedMs,
@@ -706,50 +912,78 @@ export function sortDirectorySlab(
   return order;
 }
 
-/** Shortest path (Six Degrees) BFS over relationship adjacency */
+/** O(1) connected-component check via PreGraph compId */
+export function areNodesConnected(store: PreSuiteStore, startId: string, endId: string): boolean {
+  const u = store.nodeIndexById.get(startId);
+  const v = store.nodeIndexById.get(endId);
+  if (u === undefined || v === undefined) return false;
+  return areConnected(store.graph, u, v);
+}
+
+/**
+ * Shortest path (Six Degrees) via PreGraph flat-CSR Bidirectional BFS
+ * with O(1) `compId` early-reject and optional category & node-bitmask filters.
+ */
 export function findShortestPath(
   store: PreSuiteStore,
   startId: string,
   endId: string,
-  allowedCategories?: Set<RelationCategory>
+  allowedCategories?: Set<RelationCategory>,
+  nodeMask?: Uint32Array | null
 ): { nodeIds: string[]; edges: GraphEdge[] } | null {
   if (startId === endId) return { nodeIds: [startId], edges: [] };
-  const visited = new Set<string>([startId]);
-  const parent = new Map<string, { prevId: string; edge: GraphEdge }>();
-  const queue: string[] = [startId];
-  let head = 0;
 
-  while (head < queue.length) {
-    const cur = queue[head++];
-    const neighbors = store.neighborsById.get(cur);
-    if (!neighbors) continue;
-    for (let i = 0; i < neighbors.length; i++) {
-      const nb = neighbors[i];
-      if (allowedCategories && !allowedCategories.has(nb.edge.category)) continue;
-      const nid = nb.node.id;
-      if (visited.has(nid)) continue;
-      visited.add(nid);
-      parent.set(nid, { prevId: cur, edge: nb.edge });
-      if (nid === endId) {
-        const nodeIds: string[] = [];
-        const edges: GraphEdge[] = [];
-        let trace: string | undefined = endId;
-        while (trace && trace !== startId) {
-          nodeIds.push(trace);
-          const p = parent.get(trace);
-          if (!p) break;
-          edges.push(p.edge);
-          trace = p.prevId;
-        }
-        nodeIds.push(startId);
-        nodeIds.reverse();
-        edges.reverse();
-        return { nodeIds, edges };
-      }
-      queue.push(nid);
-    }
+  const src = store.nodeIndexById.get(startId);
+  const dst = store.nodeIndexById.get(endId);
+  if (src === undefined || dst === undefined) return null;
+
+  const t0 = performance.now();
+  // O(1) connected-component early-reject guard
+  if (!areConnected(store.graph, src, dst)) {
+    store.telemetry.lastPathQueryMs = performance.now() - t0;
+    return null;
   }
-  return null;
+
+  const edgeTypeMask = categoriesToEdgeTypeMask(allowedCategories);
+  if (edgeTypeMask === 0) {
+    store.telemetry.lastPathQueryMs = performance.now() - t0;
+    return null;
+  }
+
+  const res = shortestPath(store.graph, src, dst, {
+    edgeTypeMask,
+    nodeMask: nodeMask ?? null,
+  });
+  store.telemetry.lastPathQueryMs = performance.now() - t0;
+
+  if (!res.found || res.length === 0) return null;
+
+  const pathLen = res.length;
+  const nodeIds = new Array<string>(pathLen);
+  for (let i = 0; i < pathLen; i++) {
+    nodeIds[i] = store.allNodes[res.path[i]].id;
+  }
+
+  const edges = new Array<GraphEdge>(Math.max(0, pathLen - 1));
+  for (let i = 0; i < pathLen - 1; i++) {
+    const uId = nodeIds[i];
+    const vId = nodeIds[i + 1];
+    const neighbors = store.neighborsById.get(uId);
+    let matchedEdge: GraphEdge | null = null;
+    if (neighbors) {
+      for (let j = 0; j < neighbors.length; j++) {
+        const nb = neighbors[j];
+        if (nb.node.id !== vId) continue;
+        if (allowedCategories && !allowedCategories.has(nb.edge.category)) continue;
+        matchedEdge = nb.edge;
+        break;
+      }
+    }
+    if (!matchedEdge) return null;
+    edges[i] = matchedEdge;
+  }
+
+  return { nodeIds, edges };
 }
 
 /** Uniform unbiased random picker using Web Crypto API */

@@ -5,7 +5,7 @@ import { ArrowDown, ArrowUp, BookOpen, Download, Search, X } from 'lucide-react'
 import { ALIGNMENT_META, type GraphNode } from '../types/graph';
 import {
   isBitSet,
-  runCharacterGrep,
+  runCharacterGrepMask,
   sortDirectorySlab,
   type DirectorySortColumn,
   type PreSuiteStore,
@@ -36,26 +36,29 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
     return sortDirectorySlab(store, sortCol, sortDir);
   }, [store, sortCol, sortDir]);
 
-  // 2. Apply optional PreGrep text filter & active PreFacet bitmask
+  // 2. Apply optional bitset-native PreGrep text filter & active PreFacet bitmask (zero Set<number>, no 400-match cap)
   const filteredIndices = useMemo(() => {
-    let grepSet: Set<number> | null = null;
-    if (filterText.trim()) {
-      const res = runCharacterGrep(store, filterText, 35000);
-      grepSet = new Set<number>();
-      for (let i = 0; i < res.nodes.length; i++) {
-        const idx = store.charIndexById.get(res.nodes[i].id);
-        if (idx !== undefined) grepSet.add(idx);
-      }
+    const trimmed = filterText.trim();
+    let activeMask: Uint32Array | null = facetMask;
+    if (trimmed) {
+      const res = runCharacterGrepMask(store, trimmed, facetMask);
+      if (res.count === 0) return new Int32Array(0);
+      activeMask = res.bitmask;
     }
 
-    const out: number[] = [];
+    if (!activeMask) {
+      return sortedOrder;
+    }
+
+    const out = new Int32Array(sortedOrder.length);
+    let count = 0;
     for (let i = 0; i < sortedOrder.length; i++) {
       const rowIdx = sortedOrder[i];
-      if (facetMask && !isBitSet(facetMask, rowIdx)) continue;
-      if (grepSet && !grepSet.has(rowIdx)) continue;
-      out.push(rowIdx);
+      if (isBitSet(activeMask, rowIdx)) {
+        out[count++] = rowIdx;
+      }
     }
-    return Int32Array.from(out);
+    return out.subarray(0, count);
   }, [store, sortedOrder, facetMask, filterText]);
 
   // 3. PreScroll O(log N) Fenwick Tree virtual scrolling

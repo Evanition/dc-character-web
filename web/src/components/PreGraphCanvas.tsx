@@ -1,8 +1,24 @@
-import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { prepareTransformTree, hitTestPoint, marqueeQuery, type PreparedHitScene } from 'pre-suite/prehit';
 import { prepareLabels, createOutputBuffers, placeLabels, type PreparedLabels } from 'pre-suite/prelabel';
 import { prepareDAG, createLayoutResult, layoutDAG } from 'pre-suite/predag';
-import { preparePath, prepareScene, hitTestScene, getPointAtLength, type PreparedScene } from 'pre-suite/prepath';
+import {
+  prepareBatch2D,
+  renderBatch2D,
+  createDirtyLoop,
+  type PreparedBatch2D,
+  type DirtyLoop,
+} from 'pre-suite/prebatch2d';
+import {
+  createArcBuffer,
+  setArc,
+  setArcCount,
+  evalArc,
+  hitTestArcs,
+  type ArcBuffer,
+  type ArcEvalResult,
+  type ArcHitTestResult,
+} from 'pre-suite/prearc';
 import {
   Crosshair,
   GitFork,
@@ -24,7 +40,7 @@ import {
   type NodeColorMode,
   type RelationCategory,
 } from '../types/graph';
-import type { PreSuiteStore } from '../engine/dataStore';
+import { isBitSet, type PreSuiteStore } from '../engine/dataStore';
 
 export type CanvasLayoutMode = 'constellation' | 'dag';
 
@@ -36,8 +52,14 @@ export interface PreGraphCanvasHandle {
 
 interface PreGraphCanvasProps {
   store: PreSuiteStore;
-  visibleNodes: GraphNode[];
-  visibleNodeIds: Set<string>;
+  /** Optional custom node subset (e.g. ego network in CharacterDossier). Defaults to store.characters. */
+  visibleNodes?: GraphNode[];
+  /** Kept for backwards compatibility with embedded views. */
+  visibleNodeIds?: Set<string>;
+  /** Active PreFacet Uint32Array bitmask (null when unfiltered) for zero-rebuild mask-aware queries. */
+  facetMask?: Uint32Array | null;
+  /** Optional precomputed visible node count for the footer badge. */
+  visibleCount?: number;
   selectedNodeId: string | null;
   hoveredNodeId: string | null;
   onSelectNode: (node: GraphNode | null) => void;
@@ -81,7 +103,19 @@ interface FocusedArc {
   targetColor: string;
   isPath: boolean;
   isBridge: boolean;
-  pathD: string;
+}
+
+interface LayoutGeometry {
+  renderNodes: GraphNode[];
+  posX: Float32Array;
+  posY: Float32Array;
+  baseRadii: Float32Array;
+  nodeIdxById: Map<string, number>;
+  bounds: { minX: number; maxX: number; minY: number; maxY: number };
+  hitScene: PreparedHitScene;
+  villainIndices: Int32Array;
+  orgIndices: Int32Array;
+  nonOrgMask: Uint32Array | null;
 }
 
 function getNodeRadius(node: GraphNode, isSelected: boolean, isHovered: boolean): number {
@@ -99,12 +133,131 @@ function getNodeFillColor(node: GraphNode, colorMode: NodeColorMode): string {
   return node.clusterColor || ALIGNMENT_META[node.alignment]?.color || '#d4a853';
 }
 
+function buildBatch2D(
+  nodes: GraphNode[],
+  posX: Float32Array,
+  posY: Float32Array,
+  baseRadii: Float32Array,
+  colorMode: NodeColorMode
+): PreparedBatch2D {
+  const count = nodes.length;
+  const palette: string[] = [];
+  const paletteMap = new Map<string, number>();
+  const colorIds = new Uint16Array(count);
+
+  for (let i = 0; i < count; i++) {
+    const color = getNodeFillColor(nodes[i], colorMode);
+    let cid = paletteMap.get(color);
+    if (cid === undefined) {
+      cid = palette.length;
+      paletteMap.set(color, cid);
+      palette.push(color);
+    }
+    colorIds[i] = cid;
+  }
+
+  return prepareBatch2D(posX, posY, baseRadii, colorIds, palette);
+}
+
+function buildLabelIndex(
+  nodes: GraphNode[],
+  posX: Float32Array,
+  posY: Float32Array,
+  largeLabels: boolean
+): PreparedLabels {
+  const charPx = largeLabels ? 7.6 : 6.4;
+  const boxH = largeLabels ? 20 : 16;
+  const items = new Array(nodes.length);
+  for (let i = 0; i < nodes.length; i++) {
+    const nd = nodes[i];
+    const labelLen = Math.min(26, nd.name.length);
+    const w = Math.max(46, labelLen * charPx + 14);
+    const priority = (nd.degree || 0) * 10 + (nd.thumbnail ? 2 : 0);
+    items[i] = {
+      id: i,
+      x: posX[i],
+      y: posY[i],
+      width: w,
+      height: boxH,
+      priority,
+    };
+  }
+  return prepareLabels(items, null, {
+    gridRes: 64,
+    padding: largeLabels ? 5 : 4,
+    markerGap: 6,
+    maxPlaced: 128,
+  });
+}
+
+function buildHitScene(nodes: GraphNode[], posX: Float32Array, posY: Float32Array, baseRadii: Float32Array): PreparedHitScene {
+  const inputs = new Array(nodes.length);
+  for (let i = 0; i < nodes.length; i++) {
+    const r = Math.max(8, baseRadii[i] * 2.1);
+    inputs[i] = {
+      x: posX[i] - r,
+      y: posY[i] - r,
+      width: r * 2,
+      height: r * 2,
+      id: i,
+    };
+  }
+  return prepareTransformTree(inputs);
+}
+
+function classifySpecialNodes(nodes: GraphNode[]): {
+  villainIndices: Int32Array;
+  orgIndices: Int32Array;
+  nonOrgMask: Uint32Array | null;
+} {
+  const villains: number[] = [];
+  const orgs: number[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const nd = nodes[i];
+    if (nd.nodeType === 'organization') {
+      orgs.push(i);
+    } else if (nd.alignment === 'Bad') {
+      villains.push(i);
+    }
+  }
+
+  let nonOrgMask: Uint32Array | null = null;
+  if (orgs.length > 0) {
+    const words = (nodes.length + 31) >>> 5;
+    nonOrgMask = new Uint32Array(words);
+    nonOrgMask.fill(0xffffffff);
+    const rem = nodes.length & 31;
+    if (rem !== 0) {
+      nonOrgMask[words - 1] = (1 << rem) - 1;
+    }
+    for (let i = 0; i < orgs.length; i++) {
+      const idx = orgs[i];
+      nonOrgMask[idx >>> 5] &= ~(1 << (idx & 31));
+    }
+  }
+
+  return {
+    villainIndices: Int32Array.from(villains),
+    orgIndices: Int32Array.from(orgs),
+    nonOrgMask,
+  };
+}
+
+function countMaskBits(mask: Uint32Array, count: number): number {
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    if (isBitSet(mask, i)) total++;
+  }
+  return total;
+}
+
 export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCanvasProps>(
   (
     {
       store,
       visibleNodes,
-      visibleNodeIds,
+      facetMask = null,
+      visibleCount,
       selectedNodeId,
       hoveredNodeId,
       onSelectNode,
@@ -128,7 +281,11 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
   ) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const tooltipRef = useRef<HTMLDivElement | null>(null);
+    const tooltipPosRef = useRef({ x: 0, y: 0 });
     const [viewport, setViewport] = useState({ width: 1200, height: 800 });
+    const viewportRef = useRef(viewport);
+    viewportRef.current = viewport;
 
     const cameraRef = useRef<CameraState>({
       cx: 0,
@@ -167,10 +324,14 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       inside: false,
     });
 
+    const dirtyLoopRef = useRef<DirtyLoop | null>(null);
+    const markDirty = useCallback(() => {
+      dirtyLoopRef.current?.markDirty();
+    }, []);
+
     const [marqueeBox, setMarqueeBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
     const [marqueeSelectedIds, setMarqueeSelectedIds] = useState<string[]>([]);
     const [hoveredEdge, setHoveredEdge] = useState<GraphEdge | null>(null);
-    const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
     const [dagInfo, setDagInfo] = useState<{ layers: number; nodes: number; ms: number } | null>(null);
 
     const shortestPathNodeSet = useMemo(() => new Set(shortestPathIds || []), [shortestPathIds]);
@@ -178,116 +339,18 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       () => new Set((shortestPathEdges || []).map((e) => e.id)),
       [shortestPathEdges]
     );
+    const marqueeSet = useMemo(() => new Set(marqueeSelectedIds), [marqueeSelectedIds]);
 
-    // 1. Compute active node coordinates: either Constellation (2-hop e-means) or PreDAG Sugiyama Hierarchy
-    const { renderNodes, posX, posY, nodeIdxById, bounds } = useMemo(() => {
-      if (layoutMode === 'dag') {
-        const t0 = performance.now();
-        // Build a clean subgraph for PreDAG: if a node is selected, take its 1-hop + top 2-hop ego network;
-        // otherwise take top 140 highest-degree visible nodes.
-        const picked: GraphNode[] = [];
-        const pickedSet = new Set<string>();
-        const addNode = (nd: GraphNode) => {
-          if (!pickedSet.has(nd.id)) {
-            pickedSet.add(nd.id);
-            picked.push(nd);
-          }
-        };
+    // Source nodes: full store.characters in main map (referentially stable!) or custom egoNodes in CharacterDossier
+    const sourceNodes = visibleNodes ?? store.characters;
 
-        if (selectedNodeId && store.nodeById.has(selectedNodeId)) {
-          const root = store.nodeById.get(selectedNodeId)!;
-          addNode(root);
-          const nbs = store.neighborsById.get(root.id) || [];
-          const cap1 = Math.min(nbs.length, showAllFocusedLines ? 80 : 32);
-          for (let i = 0; i < cap1; i++) {
-            if (activeCategories.has(nbs[i].edge.category)) {
-              addNode(nbs[i].node);
-            }
-          }
-          // Add top 2-hop bridges up to 96 nodes
-          for (let i = 1; i < picked.length && picked.length < 96; i++) {
-            const subNbs = store.neighborsById.get(picked[i].id) || [];
-            for (let j = 0; j < Math.min(subNbs.length, 4) && picked.length < 96; j++) {
-              if (activeCategories.has(subNbs[j].edge.category)) {
-                addNode(subNbs[j].node);
-              }
-            }
-          }
-        } else {
-          const sorted = [...visibleNodes]
-            .sort((a, b) => (b.degree || 0) - (a.degree || 0))
-            .slice(0, 120);
-          for (let i = 0; i < sorted.length; i++) addNode(sorted[i]);
-        }
-
-        const idxMap = new Map<string, number>();
-        for (let i = 0; i < picked.length; i++) idxMap.set(picked[i].id, i);
-
-        const dagEdges: [number, number][] = [];
-        const seenPair = new Set<string>();
-        for (let i = 0; i < picked.length; i++) {
-          const nbs = store.neighborsById.get(picked[i].id) || [];
-          for (let j = 0; j < nbs.length; j++) {
-            if (!activeCategories.has(nbs[j].edge.category)) continue;
-            const tIdx = idxMap.get(nbs[j].node.id);
-            if (tIdx === undefined || tIdx === i) continue;
-            const key = i < tIdx ? `${i}:${tIdx}` : `${tIdx}:${i}`;
-            if (seenPair.has(key)) continue;
-            seenPair.add(key);
-            // Direct edges from higher-degree (or selected root) downward
-            if (picked[i].id === selectedNodeId) {
-              dagEdges.push([i, tIdx]);
-            } else if (picked[tIdx].id === selectedNodeId) {
-              dagEdges.push([tIdx, i]);
-            } else if ((picked[i].degree || 0) >= (picked[tIdx].degree || 0)) {
-              dagEdges.push([i, tIdx]);
-            } else {
-              dagEdges.push([tIdx, i]);
-            }
-          }
-        }
-
-        const prepDag = prepareDAG(picked.length, dagEdges, { crossingPasses: 4 });
-        const layoutOut = createLayoutResult(prepDag);
-        const widths = new Float64Array(picked.length).fill(52);
-        const heights = new Float64Array(picked.length).fill(28);
-        layoutDAG(prepDag, widths, heights, {
-          direction: 'TB',
-          nodeGap: 36,
-          layerGap: 92,
-          align: 'barycenter',
-        }, layoutOut);
-
-        const ms = performance.now() - t0;
-        store.telemetry.lastDagLayoutMs = ms;
-        setDagInfo({ layers: prepDag.numLayers, nodes: picked.length, ms });
-
-        const px = new Float32Array(picked.length);
-        const py = new Float32Array(picked.length);
-        const midX = (layoutOut.minX + layoutOut.maxX) * 0.5;
-        const midY = (layoutOut.minY + layoutOut.maxY) * 0.5;
-        for (let i = 0; i < picked.length; i++) {
-          px[i] = layoutOut.x[i] - midX;
-          py[i] = layoutOut.y[i] - midY;
-        }
-        return {
-          renderNodes: picked,
-          posX: px,
-          posY: py,
-          nodeIdxById: idxMap,
-          bounds: {
-            minX: layoutOut.minX - midX - 80,
-            maxX: layoutOut.maxX - midX + 80,
-            minY: layoutOut.minY - midY - 80,
-            maxY: layoutOut.maxY - midY + 80,
-          },
-        };
-      }
-
-      setDagInfo(null);
-      const count = visibleNodes.length;
+    // 1. PERSISTENT Cold Phase for Constellation: computed ONCE on graph load!
+    //    Never rebuilt on facet filter changes, node clicks, hovers, or path queries.
+    const constellationGeo: LayoutGeometry = useMemo(() => {
+      const count = sourceNodes.length;
       const px = new Float32Array(count);
       const py = new Float32Array(count);
+      const radii = new Float32Array(count);
       const idxMap = new Map<string, number>();
       let minX = Infinity;
       let maxX = -Infinity;
@@ -295,11 +358,12 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       let maxY = -Infinity;
 
       for (let i = 0; i < count; i++) {
-        const nd = visibleNodes[i];
+        const nd = sourceNodes[i];
         const x = nd.x ?? 0;
         const y = nd.y ?? 0;
         px[i] = x;
         py[i] = y;
+        radii[i] = getNodeRadius(nd, false, false);
         idxMap.set(nd.id, i);
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
@@ -313,62 +377,218 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         minY = -500;
         maxY = 500;
       }
+
+      const hitScene = buildHitScene(sourceNodes, px, py, radii);
+      const { villainIndices, orgIndices, nonOrgMask } = classifySpecialNodes(sourceNodes);
+
       return {
-        renderNodes: visibleNodes,
+        renderNodes: sourceNodes,
         posX: px,
         posY: py,
+        baseRadii: radii,
         nodeIdxById: idxMap,
         bounds: { minX: minX - 60, maxX: maxX + 60, minY: minY - 60, maxY: maxY + 60 },
+        hitScene,
+        villainIndices,
+        orgIndices,
+        nonOrgMask,
       };
-    }, [layoutMode, visibleNodes, selectedNodeId, store, activeCategories, showAllFocusedLines]);
+    }, [sourceNodes]);
 
-    // 2. Cold Phase: PreHit Spatial Transform Tree for zero-alloc hover/click/marquee
-    const hitScene: PreparedHitScene = useMemo(() => {
-      const inputs = new Array(renderNodes.length);
-      for (let i = 0; i < renderNodes.length; i++) {
-        const nd = renderNodes[i];
-        const r = Math.max(8, getNodeRadius(nd, false, false) * 2.1);
-        inputs[i] = {
-          x: posX[i] - r,
-          y: posY[i] - r,
-          width: r * 2,
-          height: r * 2,
-          id: i,
-        };
-      }
-      return prepareTransformTree(inputs);
-    }, [renderNodes, posX, posY]);
+    // Persistent PreBatch2D color-bucketed index for Constellation (rebuilds only on graph load or colorMode toggle)
+    const constellationBatch2D: PreparedBatch2D = useMemo(
+      () =>
+        buildBatch2D(
+          constellationGeo.renderNodes,
+          constellationGeo.posX,
+          constellationGeo.posY,
+          constellationGeo.baseRadii,
+          colorMode
+        ),
+      [constellationGeo, colorMode]
+    );
 
-    // 3. Cold Phase: PreLabel 64x64 World-Tile Priority CSR for zero-overlap node labels
-    const labelIndex: PreparedLabels = useMemo(() => {
-      const charPx = largeLabels ? 7.6 : 6.4;
-      const boxH = largeLabels ? 20 : 16;
-      const items = new Array(renderNodes.length);
-      for (let i = 0; i < renderNodes.length; i++) {
-        const nd = renderNodes[i];
-        const labelLen = Math.min(26, nd.name.length);
-        const w = Math.max(46, labelLen * charPx + 14);
-        const priority =
-          (nd.id === selectedNodeId ? 100000 : 0) +
-          (shortestPathNodeSet.has(nd.id) ? 50000 : 0) +
-          (nd.degree || 0) * 10 +
-          (nd.thumbnail ? 2 : 0);
-        items[i] = {
-          id: i,
-          x: posX[i],
-          y: posY[i],
-          width: w,
-          height: boxH,
-          priority,
-        };
+    // Persistent PreLabel index for Constellation (built ONCE on graph load; never rebuilt on click/filter!)
+    const constellationLabelIndex: PreparedLabels = useMemo(
+      () =>
+        buildLabelIndex(
+          constellationGeo.renderNodes,
+          constellationGeo.posX,
+          constellationGeo.posY,
+          largeLabels
+        ),
+      [constellationGeo, largeLabels]
+    );
+
+    // 2. Dynamic PreDAG Subgraph Layout (only computed when layoutMode === 'dag', <= 120 nodes)
+    const dagBundle = useMemo(() => {
+      if (layoutMode !== 'dag') return null;
+
+      const t0 = performance.now();
+      const picked: GraphNode[] = [];
+      const pickedSet = new Set<string>();
+      const addNode = (nd: GraphNode) => {
+        if (!pickedSet.has(nd.id)) {
+          pickedSet.add(nd.id);
+          picked.push(nd);
+        }
+      };
+
+      const isAllowedInDag = (nd: GraphNode) => {
+        if (!facetMask) return true;
+        const cIdx = store.charIndexById.get(nd.id);
+        return cIdx === undefined ? true : isBitSet(facetMask, cIdx);
+      };
+
+      if (selectedNodeId && store.nodeById.has(selectedNodeId)) {
+        const root = store.nodeById.get(selectedNodeId)!;
+        addNode(root);
+        const nbs = store.neighborsById.get(root.id) || [];
+        const cap1 = Math.min(nbs.length, showAllFocusedLines ? 80 : 32);
+        for (let i = 0; i < cap1; i++) {
+          if (activeCategories.has(nbs[i].edge.category) && isAllowedInDag(nbs[i].node)) {
+            addNode(nbs[i].node);
+          }
+        }
+        // Add top 2-hop bridges up to 96 nodes
+        for (let i = 1; i < picked.length && picked.length < 96; i++) {
+          const subNbs = store.neighborsById.get(picked[i].id) || [];
+          for (let j = 0; j < Math.min(subNbs.length, 4) && picked.length < 96; j++) {
+            if (activeCategories.has(subNbs[j].edge.category) && isAllowedInDag(subNbs[j].node)) {
+              addNode(subNbs[j].node);
+            }
+          }
+        }
+      } else {
+        const candidates: GraphNode[] = [];
+        for (let i = 0; i < sourceNodes.length; i++) {
+          if (!facetMask || isBitSet(facetMask, i)) {
+            candidates.push(sourceNodes[i]);
+          }
+        }
+        candidates.sort((a, b) => (b.degree || 0) - (a.degree || 0));
+        const limit = Math.min(120, candidates.length);
+        for (let i = 0; i < limit; i++) addNode(candidates[i]);
       }
-      return prepareLabels(items, null, {
-        gridRes: 64,
-        padding: largeLabels ? 5 : 4,
-        markerGap: 6,
-        maxPlaced: 128,
-      });
-    }, [renderNodes, posX, posY, selectedNodeId, shortestPathNodeSet, largeLabels]);
+
+      const idxMap = new Map<string, number>();
+      for (let i = 0; i < picked.length; i++) idxMap.set(picked[i].id, i);
+
+      const dagEdges: [number, number][] = [];
+      const seenPair = new Set<string>();
+      for (let i = 0; i < picked.length; i++) {
+        const nbs = store.neighborsById.get(picked[i].id) || [];
+        for (let j = 0; j < nbs.length; j++) {
+          if (!activeCategories.has(nbs[j].edge.category)) continue;
+          const tIdx = idxMap.get(nbs[j].node.id);
+          if (tIdx === undefined || tIdx === i) continue;
+          const key = i < tIdx ? `${i}:${tIdx}` : `${tIdx}:${i}`;
+          if (seenPair.has(key)) continue;
+          seenPair.add(key);
+          if (picked[i].id === selectedNodeId) {
+            dagEdges.push([i, tIdx]);
+          } else if (picked[tIdx].id === selectedNodeId) {
+            dagEdges.push([tIdx, i]);
+          } else if ((picked[i].degree || 0) >= (picked[tIdx].degree || 0)) {
+            dagEdges.push([i, tIdx]);
+          } else {
+            dagEdges.push([tIdx, i]);
+          }
+        }
+      }
+
+      const prepDag = prepareDAG(picked.length, dagEdges, { crossingPasses: 4 });
+      const layoutOut = createLayoutResult(prepDag);
+      const widths = new Float64Array(picked.length).fill(52);
+      const heights = new Float64Array(picked.length).fill(28);
+      layoutDAG(
+        prepDag,
+        widths,
+        heights,
+        {
+          direction: 'TB',
+          nodeGap: 36,
+          layerGap: 92,
+          align: 'barycenter',
+        },
+        layoutOut
+      );
+
+      const ms = performance.now() - t0;
+      store.telemetry.lastDagLayoutMs = ms;
+
+      const px = new Float32Array(picked.length);
+      const py = new Float32Array(picked.length);
+      const radii = new Float32Array(picked.length);
+      const midX = (layoutOut.minX + layoutOut.maxX) * 0.5;
+      const midY = (layoutOut.minY + layoutOut.maxY) * 0.5;
+      for (let i = 0; i < picked.length; i++) {
+        px[i] = layoutOut.x[i] - midX;
+        py[i] = layoutOut.y[i] - midY;
+        radii[i] = getNodeRadius(picked[i], false, false);
+      }
+
+      const hitScene = buildHitScene(picked, px, py, radii);
+      const { villainIndices, orgIndices, nonOrgMask } = classifySpecialNodes(picked);
+      const geo: LayoutGeometry = {
+        renderNodes: picked,
+        posX: px,
+        posY: py,
+        baseRadii: radii,
+        nodeIdxById: idxMap,
+        bounds: {
+          minX: layoutOut.minX - midX - 80,
+          maxX: layoutOut.maxX - midX + 80,
+          minY: layoutOut.minY - midY - 80,
+          maxY: layoutOut.maxY - midY + 80,
+        },
+        hitScene,
+        villainIndices,
+        orgIndices,
+        nonOrgMask,
+      };
+
+      return {
+        geo,
+        batch2D: buildBatch2D(picked, px, py, radii, colorMode),
+        labelIndex: buildLabelIndex(picked, px, py, largeLabels),
+        info: { layers: prepDag.numLayers, nodes: picked.length, ms },
+      };
+    }, [
+      layoutMode,
+      sourceNodes,
+      facetMask,
+      selectedNodeId,
+      store,
+      activeCategories,
+      showAllFocusedLines,
+      colorMode,
+      largeLabels,
+    ]);
+
+    useEffect(() => {
+      setDagInfo(dagBundle ? dagBundle.info : null);
+    }, [dagBundle]);
+
+    const activeGeo = dagBundle ? dagBundle.geo : constellationGeo;
+    const activeBatch2D = dagBundle ? dagBundle.batch2D : constellationBatch2D;
+    const activeLabelIndex = dagBundle ? dagBundle.labelIndex : constellationLabelIndex;
+    const activeMask = layoutMode === 'dag' ? null : facetMask;
+
+    const { renderNodes, posX, posY, nodeIdxById, bounds, hitScene } = activeGeo;
+
+    // Effective mask for circular PreBatch2D (excludes org diamonds if any exist in the node array)
+    const effectiveBatchMask = useMemo(() => {
+      const nonOrg = activeGeo.nonOrgMask;
+      if (!nonOrg) return activeMask;
+      if (!activeMask) return nonOrg;
+      const len = Math.min(activeMask.length, nonOrg.length);
+      const out = new Uint32Array(len);
+      for (let i = 0; i < len; i++) {
+        out[i] = activeMask[i] & nonOrg[i];
+      }
+      return out;
+    }, [activeGeo.nonOrgMask, activeMask]);
 
     // Separate PreLabel index for Story Group titles with generous padding so overview stays calm
     const clusterLabelIndex: PreparedLabels = useMemo(() => {
@@ -395,11 +615,26 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
     const labelBuffersRef = useRef(createOutputBuffers(128));
     const clusterLabelBuffersRef = useRef(createOutputBuffers(32));
 
-    // 4. Compute Focused Relationship Arcs + PrePath Scene for exact Bezier hover hit-testing
-    const { focusedArcs, pathScene, preparedPaths, focusedNeighborSet } = useMemo(() => {
+    // Pre-allocated PreArc buffer & zero-alloc query scratch objects
+    const arcBufferRef = useRef<ArcBuffer>(createArcBuffer(320));
+    const arcEvalOutRef = useRef<ArcEvalResult>({ x: 0, y: 0, tx: 0, ty: 0, angle: 0 });
+    const arcHitOutRef = useRef<ArcHitTestResult>({
+      index: -1,
+      t: 0,
+      x: 0,
+      y: 0,
+      distSq: Infinity,
+      dist: Infinity,
+      checked: 0,
+    });
+
+    // 3. Compute Focused Relationship Arcs using PreArc (analytic quadratic Beziers, zero SVG strings!)
+    const { focusedArcs, arcBuffer, focusedNeighborSet } = useMemo(() => {
       const arcs: FocusedArc[] = [];
       const nbSet = new Set<string>();
       const activeId = hoveredNodeId || selectedNodeId;
+
+      const isIdxVisible = (idx: number) => !activeMask || isBitSet(activeMask, idx);
 
       const pushEdge = (edge: GraphEdge, isPath: boolean, isBridge: boolean) => {
         const sid = typeof edge.source === 'string' ? edge.source : edge.source.id;
@@ -407,6 +642,7 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         const sIdx = nodeIdxById.get(sid);
         const tIdx = nodeIdxById.get(tid);
         if (sIdx === undefined || tIdx === undefined) return;
+        if (!isPath && (!isIdxVisible(sIdx) || !isIdxVisible(tIdx))) return;
         const sNode = renderNodes[sIdx];
         const tNode = renderNodes[tIdx];
 
@@ -447,7 +683,6 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
           targetColor: getNodeFillColor(tNode, colorMode),
           isPath,
           isBridge,
-          pathD: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${tx.toFixed(1)} ${ty.toFixed(1)}`,
         });
       };
 
@@ -478,7 +713,8 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         for (let i = 0; i < nbs.length && added < budget; i++) {
           const nb = nbs[i];
           if (!activeCategories.has(nb.edge.category)) continue;
-          if (!nodeIdxById.has(nb.node.id)) continue;
+          const nbIdx = nodeIdxById.get(nb.node.id);
+          if (nbIdx === undefined || !isIdxVisible(nbIdx)) continue;
           nbSet.add(nb.node.id);
           if (!shortestPathEdgeSet.has(nb.edge.id)) {
             pushEdge(nb.edge, false, false);
@@ -493,7 +729,8 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
           for (let i = 0; i < selNbs.length && selAdded < 16; i++) {
             const nb = selNbs[i];
             if (!activeCategories.has(nb.edge.category)) continue;
-            if (!nodeIdxById.has(nb.node.id)) continue;
+            const nbIdx = nodeIdxById.get(nb.node.id);
+            if (nbIdx === undefined || !isIdxVisible(nbIdx)) continue;
             const isBridge = nb.node.id === hoveredNodeId || nbSet.has(nb.node.id);
             nbSet.add(nb.node.id);
             if (!shortestPathEdgeSet.has(nb.edge.id)) {
@@ -504,18 +741,21 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         }
       }
 
-      // Compile PrePath scene for exact Bezier hover hit-testing (cap to 160 arcs for instant compile)
-      const capPaths = Math.min(arcs.length, 160);
-      const pPaths = new Array(capPaths);
-      for (let i = 0; i < capPaths; i++) {
-        pPaths[i] = preparePath(arcs[i].pathD);
+      // Populate reusable flat Float64Array PreArc buffer (zero string parsing, no 160-arc cap!)
+      let buf = arcBufferRef.current;
+      if (arcs.length > buf.capacity) {
+        buf = createArcBuffer(Math.max(arcs.length, buf.capacity * 2));
+        arcBufferRef.current = buf;
       }
-      const pScene: PreparedScene | null = capPaths > 0 ? prepareScene(pPaths) : null;
+      setArcCount(buf, arcs.length);
+      for (let i = 0; i < arcs.length; i++) {
+        const a = arcs[i];
+        setArc(buf, i, a.sx, a.sy, a.cx, a.cy, a.tx, a.ty);
+      }
 
       return {
         focusedArcs: arcs,
-        pathScene: pScene,
-        preparedPaths: pPaths,
+        arcBuffer: buf,
         focusedNeighborSet: nbSet,
       };
     }, [
@@ -532,28 +772,90 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       showAllFocusedLines,
       shortestPathEdges,
       shortestPathEdgeSet,
+      activeMask,
     ]);
 
-    // Fit camera to bounds helper
-    const fitCameraToBounds = (instant = false) => {
-      const w = viewport.width || 1200;
-      const h = viewport.height || 800;
-      const bw = Math.max(200, bounds.maxX - bounds.minX);
-      const bh = Math.max(200, bounds.maxY - bounds.minY);
-      const pad = compact ? 0.84 : 0.88;
-      const zoom = Math.min((w * pad) / bw, (h * pad) / bh);
-      const cx = (bounds.minX + bounds.maxX) * 0.5;
-      const cy = (bounds.minY + bounds.maxY) * 0.5;
-      const cam = cameraRef.current;
-      cam.targetCx = cx;
-      cam.targetCy = cy;
-      cam.targetZoom = Math.max(0.08, Math.min(4.5, zoom));
-      if (instant || reducedMotion) {
-        cam.cx = cam.targetCx;
-        cam.cy = cam.targetCy;
-        cam.zoom = cam.targetZoom;
+    // O(1) Priority Overrides for PreLabel (zero index rebuilds on click/hover/path!)
+    const labelPriorityOverrides = useMemo(() => {
+      const hasAny =
+        selectedNodeId !== null ||
+        hoveredNodeId !== null ||
+        (shortestPathIds !== null && shortestPathIds !== undefined && shortestPathIds.length > 0) ||
+        focusedNeighborSet.size > 0;
+      if (!hasAny) return null;
+
+      const overrides = new Map<number, number>();
+      if (focusedNeighborSet.size > 0) {
+        for (const id of focusedNeighborSet) {
+          const idx = nodeIdxById.get(id);
+          if (idx !== undefined) {
+            overrides.set(idx, 200000 + (renderNodes[idx].degree || 0) * 10);
+          }
+        }
       }
-    };
+      if (shortestPathIds) {
+        for (let i = 0; i < shortestPathIds.length; i++) {
+          const idx = nodeIdxById.get(shortestPathIds[i]);
+          if (idx !== undefined) overrides.set(idx, 500000);
+        }
+      }
+      if (hoveredNodeId) {
+        const idx = nodeIdxById.get(hoveredNodeId);
+        if (idx !== undefined) overrides.set(idx, 900000);
+      }
+      if (selectedNodeId) {
+        const idx = nodeIdxById.get(selectedNodeId);
+        if (idx !== undefined) overrides.set(idx, 1000000);
+      }
+      return overrides.size > 0 ? overrides : null;
+    }, [selectedNodeId, hoveredNodeId, shortestPathIds, focusedNeighborSet, nodeIdxById, renderNodes]);
+
+    // Highlighted node indices (small set layered on top of PreBatch2D base layer)
+    const highlightIndices = useMemo(() => {
+      const out: number[] = [];
+      const seen = new Set<number>();
+      const pushId = (id: string | null | undefined) => {
+        if (!id) return;
+        const idx = nodeIdxById.get(id);
+        if (idx === undefined || seen.has(idx)) return;
+        seen.add(idx);
+        out.push(idx);
+      };
+
+      for (const id of focusedNeighborSet) pushId(id);
+      for (let i = 0; i < marqueeSelectedIds.length; i++) pushId(marqueeSelectedIds[i]);
+      if (shortestPathIds) {
+        for (let i = 0; i < shortestPathIds.length; i++) pushId(shortestPathIds[i]);
+      }
+      pushId(hoveredNodeId);
+      pushId(selectedNodeId);
+      return out;
+    }, [focusedNeighborSet, marqueeSelectedIds, shortestPathIds, hoveredNodeId, selectedNodeId, nodeIdxById]);
+
+    // Fit camera to bounds helper
+    const fitCameraToBounds = useCallback(
+      (instant = false) => {
+        const w = viewportRef.current.width || 1200;
+        const h = viewportRef.current.height || 800;
+        const bw = Math.max(200, bounds.maxX - bounds.minX);
+        const bh = Math.max(200, bounds.maxY - bounds.minY);
+        const pad = compact ? 0.84 : 0.88;
+        const zoom = Math.min((w * pad) / bw, (h * pad) / bh);
+        const cx = (bounds.minX + bounds.maxX) * 0.5;
+        const cy = (bounds.minY + bounds.maxY) * 0.5;
+        const cam = cameraRef.current;
+        cam.targetCx = cx;
+        cam.targetCy = cy;
+        cam.targetZoom = Math.max(0.08, Math.min(4.5, zoom));
+        if (instant || reducedMotion) {
+          cam.cx = cam.targetCx;
+          cam.cy = cam.targetCy;
+          cam.zoom = cam.targetZoom;
+        }
+        markDirty();
+      },
+      [bounds.minX, bounds.maxX, bounds.minY, bounds.maxY, compact, reducedMotion, markDirty]
+    );
 
     // Fit view on initial mount or layout switch
     const initializedRef = useRef(false);
@@ -563,27 +865,33 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [layoutMode, bounds.minX, bounds.maxX, viewport.width > 0]);
 
-    useImperativeHandle(ref, () => ({
-      focusNode: (nodeId: string, zoomLevel?: number) => {
-        const idx = nodeIdxById.get(nodeId);
-        if (idx === undefined) return;
-        const cam = cameraRef.current;
-        cam.targetCx = posX[idx];
-        cam.targetCy = posY[idx];
-        cam.targetZoom = zoomLevel ?? Math.max(cam.zoom, layoutMode === 'dag' ? 1.15 : 1.55);
-        if (reducedMotion) {
-          cam.cx = cam.targetCx;
-          cam.cy = cam.targetCy;
-          cam.zoom = cam.targetZoom;
-        }
-      },
-      fitView: () => fitCameraToBounds(false),
-      zoomBy: (factor: number) => {
-        const cam = cameraRef.current;
-        cam.targetZoom = Math.max(0.06, Math.min(8, cam.targetZoom * factor));
-        if (reducedMotion) cam.zoom = cam.targetZoom;
-      },
-    }));
+    useImperativeHandle(
+      ref,
+      () => ({
+        focusNode: (nodeId: string, zoomLevel?: number) => {
+          const idx = nodeIdxById.get(nodeId);
+          if (idx === undefined) return;
+          const cam = cameraRef.current;
+          cam.targetCx = posX[idx];
+          cam.targetCy = posY[idx];
+          cam.targetZoom = zoomLevel ?? Math.max(cam.zoom, layoutMode === 'dag' ? 1.15 : 1.55);
+          if (reducedMotion) {
+            cam.cx = cam.targetCx;
+            cam.cy = cam.targetCy;
+            cam.zoom = cam.targetZoom;
+          }
+          markDirty();
+        },
+        fitView: () => fitCameraToBounds(false),
+        zoomBy: (factor: number) => {
+          const cam = cameraRef.current;
+          cam.targetZoom = Math.max(0.06, Math.min(8, cam.targetZoom * factor));
+          if (reducedMotion) cam.zoom = cam.targetZoom;
+          markDirty();
+        },
+      }),
+      [nodeIdxById, posX, posY, layoutMode, reducedMotion, fitCameraToBounds, markDirty]
+    );
 
     // Track container size with ResizeObserver
     useEffect(() => {
@@ -603,36 +911,129 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
     const screenToWorld = (sx: number, sy: number) => {
       const cam = cameraRef.current;
       return {
-        x: (sx - viewport.width * 0.5) / cam.zoom + cam.cx,
-        y: (sy - viewport.height * 0.5) / cam.zoom + cam.cy,
+        x: (sx - viewportRef.current.width * 0.5) / cam.zoom + cam.cx,
+        y: (sy - viewportRef.current.height * 0.5) / cam.zoom + cam.cy,
       };
     };
 
-    // Main 60fps Canvas Render Loop
+    // Latest render state ref for persistent createDirtyLoop (0% idle CPU burn)
+    const renderStateRef = useRef({
+      viewport,
+      activeGeo,
+      activeBatch2D,
+      activeLabelIndex,
+      activeMask,
+      effectiveBatchMask,
+      layoutMode,
+      store,
+      focusedArcs,
+      arcBuffer,
+      selectedNodeId,
+      hoveredNodeId,
+      hoveredEdge,
+      shortestPathNodeSet,
+      focusedNeighborSet,
+      marqueeSet,
+      highlightIndices,
+      labelPriorityOverrides,
+      colorMode,
+      clusterLabelIndex,
+      largeLabels,
+      reducedMotion,
+      highContrast,
+      compact,
+    });
+
+    renderStateRef.current = {
+      viewport,
+      activeGeo,
+      activeBatch2D,
+      activeLabelIndex,
+      activeMask,
+      effectiveBatchMask,
+      layoutMode,
+      store,
+      focusedArcs,
+      arcBuffer,
+      selectedNodeId,
+      hoveredNodeId,
+      hoveredEdge,
+      shortestPathNodeSet,
+      focusedNeighborSet,
+      marqueeSet,
+      highlightIndices,
+      labelPriorityOverrides,
+      colorMode,
+      clusterLabelIndex,
+      largeLabels,
+      reducedMotion,
+      highContrast,
+      compact,
+    };
+
+    // Persistent Idle-Sleep Dirty Loop via PreBatch2D createDirtyLoop()
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d', { alpha: false });
       if (!ctx) return;
 
-      let rafId = 0;
-      const marqueeSet = new Set(marqueeSelectedIds);
+      const loop = createDirtyLoop(() => {
+        const st = renderStateRef.current;
+        const {
+          viewport: vp,
+          activeGeo: geo,
+          activeBatch2D: batch,
+          activeLabelIndex: lblIdx,
+          activeMask: mask,
+          effectiveBatchMask: batchMask,
+          layoutMode: lMode,
+          store: curStore,
+          focusedArcs: arcs,
+          arcBuffer: aBuf,
+          selectedNodeId: selId,
+          hoveredNodeId: hovId,
+          hoveredEdge: hovEdge,
+          shortestPathNodeSet: pathNodes,
+          focusedNeighborSet: nbNodes,
+          marqueeSet: mSet,
+          highlightIndices: hiIndices,
+          labelPriorityOverrides: prioOverrides,
+          colorMode: cMode,
+          clusterLabelIndex: clLblIdx,
+          largeLabels: bigLbl,
+          reducedMotion: redMotion,
+          highContrast: hiContrast,
+          compact: isCompact,
+        } = st;
 
-      const render = () => {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const w = viewport.width;
-        const h = viewport.height;
+        const w = vp.width;
+        const h = vp.height;
+        if (w <= 0 || h <= 0) return;
+
         if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
           canvas.width = Math.floor(w * dpr);
           canvas.height = Math.floor(h * dpr);
         }
 
-        // Smooth camera interpolation
+        // Smooth camera interpolation with idle-sleep convergence check
         const cam = cameraRef.current;
-        const lerp = reducedMotion ? 1 : 0.16;
-        cam.cx += (cam.targetCx - cam.cx) * lerp;
-        cam.cy += (cam.targetCy - cam.cy) * lerp;
-        cam.zoom += (cam.targetZoom - cam.zoom) * lerp;
+        const dCx = cam.targetCx - cam.cx;
+        const dCy = cam.targetCy - cam.cy;
+        const dZoom = cam.targetZoom - cam.zoom;
+        const isAnimating =
+          !redMotion && (Math.abs(dCx) > 0.05 || Math.abs(dCy) > 0.05 || Math.abs(dZoom) > 0.0005);
+
+        if (isAnimating) {
+          cam.cx += dCx * 0.16;
+          cam.cy += dCy * 0.16;
+          cam.zoom += dZoom * 0.16;
+        } else {
+          cam.cx = cam.targetCx;
+          cam.cy = cam.targetCy;
+          cam.zoom = cam.targetZoom;
+        }
 
         ctx.save();
         ctx.scale(dpr, dpr);
@@ -641,7 +1042,14 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         ctx.fillStyle = '#050409';
         ctx.fillRect(0, 0, w, h);
 
-        const bgGrad = ctx.createRadialGradient(w * 0.5, h * 0.5, 40, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
+        const bgGrad = ctx.createRadialGradient(
+          w * 0.5,
+          h * 0.5,
+          40,
+          w * 0.5,
+          h * 0.5,
+          Math.max(w, h) * 0.72
+        );
         bgGrad.addColorStop(0, 'rgba(22, 18, 36, 0.28)');
         bgGrad.addColorStop(1, 'rgba(4, 3, 8, 0.72)');
         ctx.fillStyle = bgGrad;
@@ -654,17 +1062,19 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         const viewX1 = cam.cx + halfW / zoom;
         const viewY0 = cam.cy - halfH / zoom;
         const viewY1 = cam.cy + halfH / zoom;
+        const hasFocus = Boolean(selId || hovId || pathNodes.size > 0);
+        const invZoom = 1 / zoom;
+        const margin = 24 * invZoom;
 
-        // World transform
+        // 2. Soft Cluster Nebulae & 3. Focused Relationship Arcs (World Space)
         ctx.save();
         ctx.translate(halfW, halfH);
         ctx.scale(zoom, zoom);
         ctx.translate(-cam.cx, -cam.cy);
 
-        // 2. Soft Cluster Nebulae (no noisy dashed rings)
-        if (layoutMode === 'constellation' && store.clusters.length > 0 && !selectedNodeId) {
-          for (let i = 0; i < store.clusters.length; i++) {
-            const cl: ClusterSummary = store.clusters[i];
+        if (lMode === 'constellation' && curStore.clusters.length > 0 && !selId) {
+          for (let i = 0; i < curStore.clusters.length; i++) {
+            const cl: ClusterSummary = curStore.clusters[i];
             if (
               cl.x + cl.r < viewX0 ||
               cl.x - cl.r > viewX1 ||
@@ -683,11 +1093,12 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
           }
         }
 
-        // 3. Focused Relationship Arcs (Gradient Curved Filaments + PrePath Chevrons)
-        if (focusedArcs.length > 0) {
-          for (let i = 0; i < focusedArcs.length; i++) {
-            const arc = focusedArcs[i];
-            const isEdgeHover = hoveredEdge?.id === arc.edge.id;
+        // Focused Relationship Arcs (Gradient Curved Filaments + PreArc Analytic Chevrons)
+        if (arcs.length > 0) {
+          const evalOut = arcEvalOutRef.current;
+          for (let i = 0; i < arcs.length; i++) {
+            const arc = arcs[i];
+            const isEdgeHover = hovEdge?.id === arc.edge.id;
             const grad = ctx.createLinearGradient(arc.sx, arc.sy, arc.tx, arc.ty);
             if (arc.isPath || isEdgeHover) {
               grad.addColorStop(0, '#edd08a');
@@ -707,14 +1118,13 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
             ctx.quadraticCurveTo(arc.cx, arc.cy, arc.tx, arc.ty);
             ctx.stroke();
 
-            // Draw subtle directional chevron at midpoint using PrePath getPointAtLength
-            if ((arc.isPath || isEdgeHover || zoom > 0.7) && i < preparedPaths.length) {
-              const pp = preparedPaths[i];
-              const pt = getPointAtLength(pp, pp.totalLength * 0.56);
+            // Closed-form directional chevron via PreArc evalArc (zero allocations!)
+            if ((arc.isPath || isEdgeHover || zoom > 0.7) && i < aBuf.count) {
+              evalArc(aBuf, i, 0.56, evalOut);
               const size = (isEdgeHover || arc.isPath ? 5.2 : 3.8) / Math.sqrt(zoom);
               ctx.save();
-              ctx.translate(pt.x, pt.y);
-              ctx.rotate(pt.angle);
+              ctx.translate(evalOut.x, evalOut.y);
+              ctx.rotate(evalOut.angle);
               ctx.fillStyle = arc.isPath || isEdgeHover ? '#edd08a' : arc.color;
               ctx.beginPath();
               ctx.moveTo(size, 0);
@@ -727,93 +1137,183 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
           }
           ctx.globalAlpha = 1;
         }
+        ctx.restore(); // End pre-node world transform
 
-        // 4. Nodes (Culled to viewport, with alignment differentiation & focus dimming)
-        const hasFocus = Boolean(selectedNodeId || hoveredNodeId || shortestPathNodeSet.size > 0);
-        const invZoom = 1 / zoom;
-        const margin = 24 * invZoom;
-
-        for (let i = 0; i < renderNodes.length; i++) {
-          const x = posX[i];
-          const y = posY[i];
-          if (x < viewX0 - margin || x > viewX1 + margin || y < viewY0 - margin || y > viewY1 + margin) {
-            continue;
+        // 4A. Bulk Base Nodes via PreBatch2D (Screen Space, color-bucketed ~20-44 draw calls!)
+        const baseAlpha = hasFocus ? (hiContrast ? 0.28 : 0.16) : 0.88;
+        renderBatch2D(
+          ctx,
+          batch,
+          { x: viewX0, y: viewY0, zoom, width: w, height: h },
+          {
+            mask: batchMask,
+            alpha: baseAlpha,
+            lodThreshold: 1.5,
+            minRectSize: 1.25,
           }
+        );
 
-          const nd = renderNodes[i];
-          const isSel = nd.id === selectedNodeId;
-          const isHov = nd.id === hoveredNodeId;
-          const isPath = shortestPathNodeSet.has(nd.id);
-          const isNb = focusedNeighborSet.has(nd.id);
-          const isMarquee = marqueeSet.has(nd.id);
+        // 4B. Batched Villain Reticles (1 draw call), Org Diamonds, and Focused/Highlighted Nodes (World Space)
+        const needWorldOverlays =
+          (zoom > 0.45 && geo.villainIndices.length > 0) ||
+          geo.orgIndices.length > 0 ||
+          hiIndices.length > 0;
 
-          const r = getNodeRadius(nd, isSel, isHov);
-          const fill = getNodeFillColor(nd, colorMode);
+        if (needWorldOverlays) {
+          ctx.save();
+          ctx.translate(halfW, halfH);
+          ctx.scale(zoom, zoom);
+          ctx.translate(-cam.cx, -cam.cy);
 
-          let alpha = 0.88;
-          if (hasFocus && !isSel && !isHov && !isPath && !isNb && !isMarquee) {
-            alpha = highContrast ? 0.28 : 0.16;
-          }
-          ctx.globalAlpha = alpha;
+          const pxArr = geo.posX;
+          const pyArr = geo.posY;
+          const rArr = geo.baseRadii;
+          const rNodes = geo.renderNodes;
 
-          // Glow halo for active/high-degree nodes
-          if (isSel || isHov || isPath || isMarquee) {
-            ctx.fillStyle = isSel || isPath ? 'rgba(237, 208, 138, 0.28)' : `${fill}44`;
+          // Single batched path for all visible villain reticles when zoomed in
+          if (zoom > 0.45 && geo.villainIndices.length > 0) {
+            const vIdx = geo.villainIndices;
+            let drewTick = false;
             ctx.beginPath();
-            ctx.arc(x, y, r * 2.1, 0, Math.PI * 2);
-            ctx.fill();
-          }
-
-          // Node shape: Organization = diamond, Villain = orb with 4 reticle ticks, Hero/Neutral = orb
-          ctx.fillStyle = fill;
-          if (nd.nodeType === 'organization') {
-            ctx.beginPath();
-            ctx.moveTo(x, y - r * 1.25);
-            ctx.lineTo(x + r * 1.25, y);
-            ctx.lineTo(x, y + r * 1.25);
-            ctx.lineTo(x - r * 1.25, y);
-            ctx.closePath();
-            ctx.fill();
-          } else {
-            ctx.beginPath();
-            ctx.arc(x, y, r, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (nd.alignment === 'Bad' && (zoom > 0.45 || isSel || isHov || isNb)) {
-              ctx.strokeStyle = '#f08b8b';
-              ctx.lineWidth = Math.max(0.6, 0.9 / Math.sqrt(zoom));
+            for (let k = 0; k < vIdx.length; k++) {
+              const i = vIdx[k];
+              if (mask && !isBitSet(mask, i)) continue;
+              const x = pxArr[i];
+              const y = pyArr[i];
+              if (x < viewX0 - margin || x > viewX1 + margin || y < viewY0 - margin || y > viewY1 + margin) {
+                continue;
+              }
+              const r = rArr[i];
               const t0 = r + 1.2;
               const t1 = r + 3.2;
-              ctx.beginPath();
-              ctx.moveTo(x - t1, y); ctx.lineTo(x - t0, y);
-              ctx.moveTo(x + t0, y); ctx.lineTo(x + t1, y);
-              ctx.moveTo(x, y - t1); ctx.lineTo(x, y - t0);
-              ctx.moveTo(x, y + t0); ctx.lineTo(x, y + t1);
+              ctx.moveTo(x - t1, y);
+              ctx.lineTo(x - t0, y);
+              ctx.moveTo(x + t0, y);
+              ctx.lineTo(x + t1, y);
+              ctx.moveTo(x, y - t1);
+              ctx.lineTo(x, y - t0);
+              ctx.moveTo(x, y + t0);
+              ctx.lineTo(x, y + t1);
+              drewTick = true;
+            }
+            if (drewTick) {
+              ctx.globalAlpha = baseAlpha;
+              ctx.strokeStyle = '#f08b8b';
+              ctx.lineWidth = Math.max(0.6, 0.9 / Math.sqrt(zoom));
               ctx.stroke();
             }
           }
 
-          if (isSel || isHov || isPath || isMarquee) {
-            ctx.strokeStyle = isSel || isPath ? '#edd08a' : '#f2ebdc';
-            ctx.lineWidth = Math.max(1.2, 2.0 / Math.sqrt(zoom));
-            ctx.beginPath();
-            ctx.arc(x, y, r + 1.8, 0, Math.PI * 2);
-            ctx.stroke();
+          // Base organization diamonds (if any exist in renderNodes)
+          if (geo.orgIndices.length > 0) {
+            const oIdx = geo.orgIndices;
+            ctx.globalAlpha = baseAlpha;
+            for (let k = 0; k < oIdx.length; k++) {
+              const i = oIdx[k];
+              if (mask && !isBitSet(mask, i)) continue;
+              const x = pxArr[i];
+              const y = pyArr[i];
+              if (x < viewX0 - margin || x > viewX1 + margin || y < viewY0 - margin || y > viewY1 + margin) {
+                continue;
+              }
+              const r = rArr[i];
+              ctx.fillStyle = getNodeFillColor(rNodes[i], cMode);
+              ctx.beginPath();
+              ctx.moveTo(x, y - r * 1.25);
+              ctx.lineTo(x + r * 1.25, y);
+              ctx.lineTo(x, y + r * 1.25);
+              ctx.lineTo(x - r * 1.25, y);
+              ctx.closePath();
+              ctx.fill();
+            }
           }
-        }
-        ctx.globalAlpha = 1;
-        ctx.restore(); // End world transform
 
-        // 5. Mutually-exclusive Labels so the map is NEVER cluttered:
-        //    - Zoomed-out overview (no selection): show only well-spaced Story Group titles (no dark boxes)
-        //    - Zoomed-in OR character focused OR Tree View: show only clean, deduplicated character labels
+          // Highlighted / Selected / Hovered / Path / Neighbor / Marquee Nodes cleanly layered on top
+          if (hiIndices.length > 0) {
+            ctx.globalAlpha = 0.88;
+            for (let k = 0; k < hiIndices.length; k++) {
+              const i = hiIndices[k];
+              const nd = rNodes[i];
+              if (!nd) continue;
+              const isSel = nd.id === selId;
+              const isHov = nd.id === hovId;
+              const isPath = pathNodes.has(nd.id);
+              const isNb = nbNodes.has(nd.id);
+              const isMarquee = mSet.has(nd.id);
+
+              if (mask && !isBitSet(mask, i) && !isSel && !isHov && !isPath) continue;
+
+              const x = pxArr[i];
+              const y = pyArr[i];
+              if (x < viewX0 - margin || x > viewX1 + margin || y < viewY0 - margin || y > viewY1 + margin) {
+                continue;
+              }
+
+              const r = getNodeRadius(nd, isSel, isHov);
+              const fill = getNodeFillColor(nd, cMode);
+
+              // Glow halo for active/path/marquee nodes
+              if (isSel || isHov || isPath || isMarquee) {
+                ctx.fillStyle = isSel || isPath ? 'rgba(237, 208, 138, 0.28)' : `${fill}44`;
+                ctx.beginPath();
+                ctx.arc(x, y, r * 2.1, 0, Math.PI * 2);
+                ctx.fill();
+              }
+
+              ctx.fillStyle = fill;
+              if (nd.nodeType === 'organization') {
+                ctx.beginPath();
+                ctx.moveTo(x, y - r * 1.25);
+                ctx.lineTo(x + r * 1.25, y);
+                ctx.lineTo(x, y + r * 1.25);
+                ctx.lineTo(x - r * 1.25, y);
+                ctx.closePath();
+                ctx.fill();
+              } else {
+                ctx.beginPath();
+                ctx.arc(x, y, r, 0, Math.PI * 2);
+                ctx.fill();
+
+                if (nd.alignment === 'Bad' && (zoom > 0.45 || isSel || isHov || isNb)) {
+                  ctx.strokeStyle = '#f08b8b';
+                  ctx.lineWidth = Math.max(0.6, 0.9 / Math.sqrt(zoom));
+                  const t0 = r + 1.2;
+                  const t1 = r + 3.2;
+                  ctx.beginPath();
+                  ctx.moveTo(x - t1, y);
+                  ctx.lineTo(x - t0, y);
+                  ctx.moveTo(x + t0, y);
+                  ctx.lineTo(x + t1, y);
+                  ctx.moveTo(x, y - t1);
+                  ctx.lineTo(x, y - t0);
+                  ctx.moveTo(x, y + t0);
+                  ctx.lineTo(x, y + t1);
+                  ctx.stroke();
+                }
+              }
+
+              if (isSel || isHov || isPath || isMarquee) {
+                ctx.strokeStyle = isSel || isPath ? '#edd08a' : '#f2ebdc';
+                ctx.lineWidth = Math.max(1.2, 2.0 / Math.sqrt(zoom));
+                ctx.beginPath();
+                ctx.arc(x, y, r + 1.8, 0, Math.PI * 2);
+                ctx.stroke();
+              }
+            }
+          }
+
+          ctx.globalAlpha = 1;
+          ctx.restore();
+        }
+
+        // 5. Mutually-exclusive Labels (Mask-Aware Persistent PreLabel + O(1) Priority Overrides)
         const showClusterOverview =
-          layoutMode === 'constellation' && !hasFocus && zoom < 0.72 && store.clusters.length > 0;
+          lMode === 'constellation' && !hasFocus && zoom < 0.72 && curStore.clusters.length > 0;
 
         if (showClusterOverview) {
           const clBufs = clusterLabelBuffersRef.current;
           const clPlaced = placeLabels(
-            clusterLabelIndex,
+            clLblIdx,
             viewX0,
             viewY0,
             viewX1,
@@ -829,29 +1329,28 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
             ctx.save();
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
-            ctx.font = `600 ${largeLabels ? 11.5 : 10.5}px "Cinzel", Georgia, serif`;
+            ctx.font = `600 ${bigLbl ? 11.5 : 10.5}px "Cinzel", Georgia, serif`;
             ctx.shadowColor = 'rgba(5, 4, 9, 0.95)';
             ctx.shadowBlur = 6;
-            const boxH = largeLabels ? 22 : 18;
+            const boxH = bigLbl ? 22 : 18;
             for (let i = 0; i < clPlaced; i++) {
-              const cl = store.clusters[clBufs.outIds[i]];
+              const cl = curStore.clusters[clBufs.outIds[i]];
               if (!cl) continue;
               const lx = clBufs.outScreenXY[i * 2];
               const ly = clBufs.outScreenXY[i * 2 + 1];
               const shortName = cl.name.split('(')[0].trim();
               const title = (shortName.length > 24 ? `${shortName.slice(0, 22)}…` : shortName).toUpperCase();
-              ctx.fillStyle = highContrast ? '#f2ebdc' : '#edd08a';
+              ctx.fillStyle = hiContrast ? '#f2ebdc' : '#edd08a';
               ctx.fillText(title, lx + 4, ly + boxH * 0.5);
             }
             ctx.restore();
           }
         } else {
-          // Character labels (zero-overlap via PreLabel, deduplicated by display name)
           const tLbl0 = performance.now();
-          const maxLabels = compact ? 18 : layoutMode === 'dag' ? 42 : hasFocus ? 28 : zoom > 1.4 ? 32 : 18;
+          const maxLabels = isCompact ? 18 : lMode === 'dag' ? 42 : hasFocus ? 28 : zoom > 1.4 ? 32 : 18;
           const outBufs = labelBuffersRef.current;
           const placed = placeLabels(
-            labelIndex,
+            lblIdx,
             viewX0,
             viewY0,
             viewX1,
@@ -861,33 +1360,33 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
             maxLabels,
             outBufs.outIds,
             outBufs.outScreenXY,
-            largeLabels ? 8 : 7
+            bigLbl ? 8 : 7,
+            mask || prioOverrides ? { mask, priorityOverrides: prioOverrides } : null
           );
-          store.telemetry.lastLabelPlaceMs = performance.now() - tLbl0;
+          curStore.telemetry.lastLabelPlaceMs = performance.now() - tLbl0;
 
           if (placed > 0) {
             ctx.save();
-            const fontSize = largeLabels ? 12 : 11;
+            const fontSize = bigLbl ? 12 : 11;
             ctx.font = `500 ${fontSize}px "Space Grotesk", system-ui, sans-serif`;
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
             const seenNames = new Set<string>();
+            const rNodes = geo.renderNodes;
 
             for (let i = 0; i < placed; i++) {
               const nodeIdx = outBufs.outIds[i];
-              const nd = renderNodes[nodeIdx];
+              const nd = rNodes[nodeIdx];
               if (!nd) continue;
 
               const isSpecial =
-                nd.id === selectedNodeId ||
-                nd.id === hoveredNodeId ||
-                shortestPathNodeSet.has(nd.id) ||
-                focusedNeighborSet.has(nd.id);
+                nd.id === selId ||
+                nd.id === hovId ||
+                pathNodes.has(nd.id) ||
+                nbNodes.has(nd.id);
 
-              // When a character is focused, hide unrelated background labels completely
               if (hasFocus && !isSpecial) continue;
 
-              // Avoid showing 5 identical "Batman" pills on screen unless it's the selected/hovered node
               const nameKey = nd.name.toLowerCase();
               if (!isSpecial && seenNames.has(nameKey)) continue;
               seenNames.add(nameKey);
@@ -897,20 +1396,20 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
               const label = nd.name.length > 24 ? `${nd.name.slice(0, 22)}…` : nd.name;
               const tw = ctx.measureText(label).width;
               const boxW = tw + 12;
-              const boxH = largeLabels ? 20 : 17;
+              const boxH = bigLbl ? 20 : 17;
 
-              ctx.fillStyle = nd.id === selectedNodeId ? 'rgba(24, 20, 36, 0.96)' : 'rgba(9, 8, 15, 0.86)';
+              ctx.fillStyle = nd.id === selId ? 'rgba(24, 20, 36, 0.96)' : 'rgba(9, 8, 15, 0.86)';
               ctx.fillRect(lx, ly, boxW, boxH);
               ctx.strokeStyle =
-                nd.id === selectedNodeId
+                nd.id === selId
                   ? '#edd08a'
                   : isSpecial
                   ? 'rgba(212, 168, 83, 0.45)'
                   : 'rgba(212, 168, 83, 0.2)';
-              ctx.lineWidth = nd.id === selectedNodeId ? 1.2 : 0.8;
+              ctx.lineWidth = nd.id === selId ? 1.2 : 0.8;
               ctx.strokeRect(lx, ly, boxW, boxH);
 
-              ctx.fillStyle = nd.id === selectedNodeId ? '#edd08a' : '#f2ebdc';
+              ctx.fillStyle = nd.id === selId ? '#edd08a' : '#f2ebdc';
               ctx.fillText(label, lx + 6, ly + boxH * 0.5 + 0.5);
             }
             ctx.restore();
@@ -918,36 +1417,66 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         }
 
         ctx.restore();
-        rafId = requestAnimationFrame(render);
-      };
 
-      rafId = requestAnimationFrame(render);
-      return () => cancelAnimationFrame(rafId);
+        // Keep waking ONLY while camera is interpolating; otherwise sleep at 0% CPU!
+        if (isAnimating) {
+          loop.markDirty();
+        }
+      });
+
+      dirtyLoopRef.current = loop;
+      loop.start();
+
+      return () => {
+        loop.destroy();
+        if (dirtyLoopRef.current === loop) {
+          dirtyLoopRef.current = null;
+        }
+      };
+    }, []);
+
+    // Wake idle-sleep render loop whenever any visual state/prop changes
+    useEffect(() => {
+      markDirty();
     }, [
       viewport,
-      renderNodes,
-      posX,
-      posY,
+      activeGeo,
+      activeBatch2D,
+      activeLabelIndex,
+      activeMask,
+      effectiveBatchMask,
       layoutMode,
-      store,
       focusedArcs,
-      preparedPaths,
       selectedNodeId,
       hoveredNodeId,
       hoveredEdge,
       shortestPathNodeSet,
       focusedNeighborSet,
-      marqueeSelectedIds,
+      marqueeSet,
+      highlightIndices,
+      labelPriorityOverrides,
       colorMode,
-      labelIndex,
       clusterLabelIndex,
       largeLabels,
       reducedMotion,
       highContrast,
       compact,
+      markDirty,
     ]);
 
-    // Pointer Events: Pan, Wheel Zoom, PreHit Point Pick, PreHit Shift+Drag Marquee, PrePath Arc Hover
+    // Direct DOM ref tooltip positioning (zero React setState on pointermove!)
+    const updateTooltipPosition = (sx: number, sy: number) => {
+      tooltipPosRef.current.x = sx;
+      tooltipPosRef.current.y = sy;
+      const el = tooltipRef.current;
+      if (el) {
+        const tx = Math.min(viewportRef.current.width - 305, Math.max(12, sx + 16));
+        const ty = Math.min(viewportRef.current.height - 140, Math.max(12, sy + 16));
+        el.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+      }
+    };
+
+    // Pointer Events: Pan, Wheel Zoom, Mask-Aware PreHit Point/Marquee, PreArc Bezier Hover
     const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
       if (e.button !== 0) return;
       const rect = e.currentTarget.getBoundingClientRect();
@@ -977,7 +1506,7 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
       pointerScreenRef.current = { x: sx, y: sy, inside: true };
-      setTooltipPos({ x: sx, y: sy });
+      updateTooltipPosition(sx, sy);
 
       const drag = dragRef.current;
       if (drag.active) {
@@ -993,6 +1522,7 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
           cam.cy = drag.camStartCy - dy / cam.zoom;
           cam.targetCx = cam.cx;
           cam.targetCy = cam.cy;
+          markDirty();
         } else {
           setMarqueeBox({
             x0: Math.min(drag.startX, sx),
@@ -1004,10 +1534,10 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         return;
       }
 
-      // Hot Phase: PreHit O(1) spatial point hit-test
+      // Hot Phase: Mask-Aware PreHit O(1) spatial point hit-test
       const world = screenToWorld(sx, sy);
       const tHit0 = performance.now();
-      const hitIdx = hitTestPoint(hitScene, world.x, world.y);
+      const hitIdx = hitTestPoint(hitScene, world.x, world.y, activeMask);
       store.telemetry.lastHitTestMs = performance.now() - tHit0;
 
       if (hitIdx >= 0 && hitIdx < renderNodes.length) {
@@ -1016,12 +1546,12 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         if (hoveredEdge) setHoveredEdge(null);
       } else {
         if (hoveredNodeId) onHoverNode(null);
-        // Check PrePath scene for curved relationship arc hover
-        if (pathScene) {
+        // Check PreArc analytic quadratic Bezier hit-test for curved relationship arcs
+        if (arcBuffer.count > 0) {
           const tol = Math.max(6, 10 / cameraRef.current.zoom);
-          const hit = hitTestScene(pathScene, world.x, world.y, tol);
-          if (hit && hit.pathIndex < focusedArcs.length) {
-            const edge = focusedArcs[hit.pathIndex].edge;
+          const hit = hitTestArcs(arcBuffer, world.x, world.y, tol * 2, arcHitOutRef.current);
+          if (hit.index >= 0 && hit.index < focusedArcs.length) {
+            const edge = focusedArcs[hit.index].edge;
             if (hoveredEdge?.id !== edge.id) setHoveredEdge(edge);
           } else if (hoveredEdge) {
             setHoveredEdge(null);
@@ -1045,7 +1575,7 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       if (drag.mode === 'marquee') {
         const w0 = screenToWorld(Math.min(drag.startX, drag.curX), Math.min(drag.startY, drag.curY));
         const w1 = screenToWorld(Math.max(drag.startX, drag.curX), Math.max(drag.startY, drag.curY));
-        const hits = marqueeQuery(hitScene, w0.x, w0.y, w1.x, w1.y) as Int32Array;
+        const hits = marqueeQuery(hitScene, w0.x, w0.y, w1.x, w1.y, undefined, activeMask) as Int32Array;
         const ids: string[] = [];
         for (let i = 0; i < hits.length; i++) {
           const nd = renderNodes[hits[i]];
@@ -1059,7 +1589,7 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
       if (!drag.moved) {
         const rect = e.currentTarget.getBoundingClientRect();
         const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
-        const hitIdx = hitTestPoint(hitScene, world.x, world.y);
+        const hitIdx = hitTestPoint(hitScene, world.x, world.y, activeMask);
         if (hitIdx >= 0 && hitIdx < renderNodes.length) {
           onSelectNode(renderNodes[hitIdx]);
         } else if (hoveredEdge && onSelectEdge) {
@@ -1090,9 +1620,20 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
         cam.cx = cam.targetCx;
         cam.cy = cam.targetCy;
       }
+      markDirty();
     };
 
     const hoveredNode = hoveredNodeId ? store.nodeById.get(hoveredNodeId) || null : null;
+
+    const displayedNodeCount = useMemo(() => {
+      if (layoutMode === 'dag') return renderNodes.length;
+      if (typeof visibleCount === 'number') return visibleCount;
+      if (activeMask) return countMaskBits(activeMask, renderNodes.length);
+      return renderNodes.length;
+    }, [layoutMode, visibleCount, activeMask, renderNodes.length]);
+
+    const initialTooltipX = Math.min(viewport.width - 305, Math.max(12, tooltipPosRef.current.x + 16));
+    const initialTooltipY = Math.min(viewport.height - 140, Math.max(12, tooltipPosRef.current.y + 16));
 
     return (
       <div
@@ -1159,13 +1700,13 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
           </div>
         )}
 
-        {/* Cursor-Proximate Node or Edge Hover Tooltip with Portrait Preview */}
+        {/* Cursor-Proximate Node or Edge Hover Tooltip (direct DOM ref transform, zero React re-renders) */}
         {(hoveredNode || hoveredEdge) && (
           <div
-            className="cn-plate cn-reticle pointer-events-none absolute z-30 max-w-[290px] px-3 py-2.5 shadow-2xl"
+            ref={tooltipRef}
+            className="cn-plate cn-reticle pointer-events-none absolute top-0 left-0 z-30 max-w-[290px] px-3 py-2.5 shadow-2xl will-change-transform"
             style={{
-              left: Math.min(viewport.width - 305, Math.max(12, tooltipPos.x + 16)),
-              top: Math.min(viewport.height - 140, Math.max(12, tooltipPos.y + 16)),
+              transform: `translate3d(${initialTooltipX}px, ${initialTooltipY}px, 0)`,
             }}
           >
             {hoveredNode ? (
@@ -1205,48 +1746,50 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
                   </div>
                 </div>
               </div>
-            ) : hoveredEdge ? (() => {
-              const sNode = store.nodeById.get(
-                typeof hoveredEdge.source === 'string' ? hoveredEdge.source : hoveredEdge.source.id
-              );
-              const tNode = store.nodeById.get(
-                typeof hoveredEdge.target === 'string' ? hoveredEdge.target : hoveredEdge.target.id
-              );
-              return (
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-[#f2ebdc]">
-                    <span
-                      className="h-2 w-2 shrink-0 rounded-full"
-                      style={{ backgroundColor: CATEGORY_META[hoveredEdge.category]?.color || '#d4a853' }}
-                    />
-                    <span className="truncate">
-                      {hoveredEdge.label || CATEGORY_META[hoveredEdge.category]?.label}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {sNode?.thumbnail && (
-                      <img
-                        src={sNode.thumbnail}
-                        alt=""
-                        referrerPolicy="no-referrer"
-                        className="h-8 w-8 shrink-0 rounded-[2px] border border-[#d4a853]/30 object-cover object-top"
+            ) : hoveredEdge ? (
+              (() => {
+                const sNode = store.nodeById.get(
+                  typeof hoveredEdge.source === 'string' ? hoveredEdge.source : hoveredEdge.source.id
+                );
+                const tNode = store.nodeById.get(
+                  typeof hoveredEdge.target === 'string' ? hoveredEdge.target : hoveredEdge.target.id
+                );
+                return (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-[#f2ebdc]">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: CATEGORY_META[hoveredEdge.category]?.color || '#d4a853' }}
                       />
-                    )}
-                    <div className="min-w-0 flex-1 truncate text-[11px] text-[#bfb49e]">
-                      {sNode?.name || ''} → {tNode?.name || ''}
+                      <span className="truncate">
+                        {hoveredEdge.label || CATEGORY_META[hoveredEdge.category]?.label}
+                      </span>
                     </div>
-                    {tNode?.thumbnail && (
-                      <img
-                        src={tNode.thumbnail}
-                        alt=""
-                        referrerPolicy="no-referrer"
-                        className="h-8 w-8 shrink-0 rounded-[2px] border border-[#d4a853]/30 object-cover object-top"
-                      />
-                    )}
+                    <div className="flex items-center gap-2">
+                      {sNode?.thumbnail && (
+                        <img
+                          src={sNode.thumbnail}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="h-8 w-8 shrink-0 rounded-[2px] border border-[#d4a853]/30 object-cover object-top"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1 truncate text-[11px] text-[#bfb49e]">
+                        {sNode?.name || ''} → {tNode?.name || ''}
+                      </div>
+                      {tNode?.thumbnail && (
+                        <img
+                          src={tNode.thumbnail}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="h-8 w-8 shrink-0 rounded-[2px] border border-[#d4a853]/30 object-cover object-top"
+                        />
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })() : null}
+                );
+              })()
+            ) : null}
           </div>
         )}
 
@@ -1266,7 +1809,7 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
           <div className="pointer-events-none absolute bottom-3 left-3 z-10 hidden items-center gap-2 rounded-[2px] border border-[#d4a853]/18 bg-[#0b0a12]/88 px-2.5 py-1 text-[11px] text-[#bfb49e] sm:flex">
             <Sparkles className="h-3 w-3 text-[#d4a853]" aria-hidden="true" />
             <span>
-              <strong className="text-[#f2ebdc]">{renderNodes.length.toLocaleString()}</strong> shown · Drag to move · Scroll to zoom · Click a dot to inspect
+              <strong className="text-[#f2ebdc]">{displayedNodeCount.toLocaleString()}</strong> shown · Drag to move · Scroll to zoom · Click a dot to inspect
             </span>
           </div>
         )}
@@ -1318,6 +1861,8 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
               onClick={() => {
                 const cam = cameraRef.current;
                 cam.targetZoom = Math.min(8, cam.targetZoom * 1.35);
+                if (reducedMotion) cam.zoom = cam.targetZoom;
+                markDirty();
               }}
               className="p-2 text-[#bfb49e] hover:text-[#edd08a]"
               aria-label="Zoom in"
@@ -1330,6 +1875,8 @@ export const PreGraphCanvas = React.forwardRef<PreGraphCanvasHandle, PreGraphCan
               onClick={() => {
                 const cam = cameraRef.current;
                 cam.targetZoom = Math.max(0.06, cam.targetZoom / 1.35);
+                if (reducedMotion) cam.zoom = cam.targetZoom;
+                markDirty();
               }}
               className="p-2 text-[#bfb49e] hover:text-[#edd08a]"
               aria-label="Zoom out"
